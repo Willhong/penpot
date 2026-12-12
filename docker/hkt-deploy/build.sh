@@ -75,7 +75,15 @@ mkdir -p "$ctx/executor-frontend/target" "$ctx/executor-frontend/wasm"
 rsync -a frontend/node_modules frontend/packages frontend/text-editor frontend/package.json \
     "$ctx/executor-frontend/"
 rsync -a --exclude '*.map' frontend/target/executor "$ctx/executor-frontend/target/"
-cp bundles/frontend/js/render-wasm.js bundles/frontend/js/render-wasm.wasm "$ctx/executor-frontend/wasm/"
+# a release build keeps its scripts in js/<version tag>/
+shopt -s nullglob
+wasm_js=(bundles/frontend/js/render-wasm.js bundles/frontend/js/*/render-wasm.js)
+shopt -u nullglob
+if [[ ${#wasm_js[@]} -ne 1 ]]; then
+    echo "expected one render-wasm.js in bundles/frontend/js, found ${#wasm_js[@]}" >&2
+    exit 1
+fi
+cp "${wasm_js[0]}" "${wasm_js[0]%.js}.wasm" "$ctx/executor-frontend/wasm/"
 # the executor reads the version it reports from the index.html above the wasm directory
 cp bundles/frontend/index.html "$ctx/executor-frontend/"
 cp "$HERE/Dockerfile.mcp-executor" "$ctx/Dockerfile"

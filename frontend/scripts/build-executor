@@ -8,8 +8,9 @@
 #
 # The bundle loads its translations next to itself, like the browser does
 # from js/, so the built translation files are copied there. They come from
-# the app assets build (`pnpm run build:app:assets` or the watch); render-wasm
-# must be built for the frontend target (`../render-wasm/build frontend`).
+# the app assets build (`pnpm run build:app:assets` or the watch), which puts
+# them in js/ and a release build in js/<version tag>/; render-wasm must be
+# built for the frontend target (`../render-wasm/build frontend`).
 
 set -e
 
@@ -18,4 +19,14 @@ cd "$(dirname "$0")/.."
 MODE="${1:-compile}"
 
 clojure -M:dev:shadow-cljs "$MODE" executor
-cp resources/public/js/translation.*.js target/executor/
+shopt -s nullglob
+translations=(resources/public/js/translation.*.js resources/public/js/*/translation.*.js)
+if [[ ${#translations[@]} -eq 0 ]]; then
+    echo "no built translations in resources/public/js; run the app assets build first" >&2
+    exit 1
+fi
+if [[ $(printf '%s\n' "${translations[@]##*/}" | sort | uniq -d) ]]; then
+    echo "translations from more than one build in resources/public/js" >&2
+    exit 1
+fi
+cp "${translations[@]}" target/executor/
