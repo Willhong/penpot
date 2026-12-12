@@ -124,3 +124,14 @@ upstream develop(`31c139b49`, 2026-12-11)을 합친 `0df8d8fe1`과 배포에서 
 ### 남은 것 (2026-12-12)
 
 - **공유 팀의 역할 변경**: backend가 팀 멤버 역할 변경·소유자 이전 때 admin console의 `api/teams/<id>/viewers`를 묻는데, 2.20.0 console에는 없어 406이 오고 그 동작이 실패한다. 공유 팀이 0개라 지금 막힌 사용자는 없고, 화면 표시용 조회는 backend 로그에 `nitrate request failed` 오류만 남긴다. 사용자 결정(2026-12-12): 그대로 두고, 이 API가 있는 upstream admin console이 나오면 Harbor에 옮겨 `values.yaml`의 `adminConsole.image.tag`를 올린다.
+
+## 7. 서버 실행기 권한 (2026-12-12, `f002956fd`, Helm revision 10)
+
+서버 실행기는 MCP plugin의 `manifest.json`에 있는 권한 7개만 가졌다. 브라우저에서는 frontend가 plugin을 자기 목록(`register.cljs`의 `mcp-permissions`)으로 설치해 `allow:global`·`allow:localstorage`·`manage:projects`·`manage:teams`·`manage:delete`까지 받는다. 그래서 `penpotMgmt.listTeams()`·`createTeam()`이 서버에서만 `Permission manage:teams is not granted`로 거부됐다. 실행기 manifest(`McpPluginManifest.ts`)를 frontend 목록과 같게 하고, 두 목록이 어긋나면 실패하는 시험을 넣었다.
+
+| 확인 | 결과 |
+|---|---|
+| 배포 전 백업 | `~/backups/penpot/2026-12-12-mcp-permissions/penpot.pgdump` (목록 읽기 정상). migration 없음 |
+| 팀 조회 | `listTeams()`가 팀 `Default`와 프로젝트 3개를 돌려준다 |
+| 휴지통 이동 | 임시 파일을 만들고 `remove()`하면 `listDeletedFiles()`에 있고 Drafts 목록에서 빠진다 |
+| 편집 | 기존 시험 파일 수정 저장(revn 4) |
