@@ -1,7 +1,8 @@
 # Helm values for design.hktlabs.com (chart penpot/penpot 1.11.3), layered
 # over the release's base values (`helm get values penpot -n penpot`).
 # Image tags come from the command line (`--set-string`), see README.md.
-# The admin console stays on the upstream image: its source is not here.
+# The admin console stays on the upstream image (its source is not here),
+# mirrored to Harbor like the others: k3s pulls from Docker Hub fail.
 config:
   # The backend reads an `Authorization: Token` header only with
   # `enable-access-tokens`; without it every server execution is refused
@@ -19,6 +20,13 @@ backend:
 exporter:
   image:
     repository: harbor.hktlabs.com/library/penpot-exporter
+adminConsole:
+  image:
+    repository: harbor.hktlabs.com/library/penpot-admin-console
+    # The frontend nginx strips /admin-console before proxying (upstream
+    # #12358); 2.18.x consoles expect the prefix and redirect in a loop.
+    # Upstream 2.20.0 ships this nginx together with its console.
+    tag: "2.20.0"
 mcp:
   image:
     repository: harbor.hktlabs.com/library/penpot-mcp-executor
