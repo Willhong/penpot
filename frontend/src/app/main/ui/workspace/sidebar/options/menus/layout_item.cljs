@@ -19,6 +19,7 @@
    [app.main.ui.components.numeric-input :as deprecated-input]
    [app.main.ui.components.radio-buttons :refer [radio-button radio-buttons]]
    [app.main.ui.components.title-bar :refer [title-bar*]]
+   [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
    [app.main.ui.ds.foundations.assets.icon :as i]
    [app.main.ui.icons :as deprecated-icon]
    [app.main.ui.workspace.sidebar.options.common :as soc]
@@ -408,12 +409,19 @@
         (= type :multiple)
         [:> margin-multiple* props])]
 
-     [:button {:class (stl/css-case
-                       :margin-mode true
-                       :selected (= type :multiple))
-               :title "Margin - multiple"
-               :on-click on-type-change'}
-      deprecated-icon/margin]]))
+     [:> icon-button* {:variant "ghost"
+                       :tooltip-class (stl/css :margin-mode)
+                       :tooltip-placement "top-left"
+                       :aria-pressed (= type :multiple)
+                       :aria-label "Margin - multiple"
+                       :icon i/margin
+                       :on-click on-type-change'}]]))
+
+(defn sizing-option
+  "Returns the sizing button to show as selected for the `sizing` value
+  of a shape. A shape without sizing behaves as fixed size."
+  [sizing]
+  (d/name (d/nilv sizing :fix)))
 
 (mf/defc element-behaviour-horizontal
   {::mf/props :obj
@@ -425,7 +433,7 @@
                  :two-element (or has-fill is-auto)
                  :three-element (and has-fill is-auto))}
    [:& radio-buttons
-    {:selected  (d/name value)
+    {:selected  (sizing-option value)
      :decode-fn keyword
      :on-change on-change
      :name      "flex-behaviour-h"}
@@ -459,7 +467,7 @@
                  :two-element (or has-fill is-auto)
                  :three-element (and has-fill is-auto))}
    [:& radio-buttons
-    {:selected  (d/name value)
+    {:selected  (sizing-option value)
      :decode-fn keyword
      :on-change on-change
      :name      "flex-behaviour-v"}
@@ -506,31 +514,42 @@
                      :title "Align self end"
                      :id    "align-self-end"}]])
 
+;; A multiple selection gives nil for missing attrs and :multiple for mixed ones
+(def ^:private schema:number-value
+  [:maybe [:or :float :int [:= :multiple]]])
+
 (def ^:private schema:layout-item-props-schema
   [:map
    [:layout-item-margin
     {:optional true}
-    [:map
-     [:m1 {:optional true} [:or :float :int]]
-     [:m2 {:optional true} [:or :float :int]]
-     [:m3 {:optional true} [:or :float :int]]
-     [:m4 {:optional true} [:or :float :int]]]]
+    [:maybe
+     [:or
+      [:= :multiple]
+      [:map
+       [:m1 {:optional true} schema:number-value]
+       [:m2 {:optional true} schema:number-value]
+       [:m3 {:optional true} schema:number-value]
+       [:m4 {:optional true} schema:number-value]]]]]
 
-   [:layout-item-margin-type {:optional true} :keyword]
+   [:layout-item-margin-type {:optional true} [:maybe :keyword]]
 
-   [:layout-item-h-sizing {:optional true} :keyword]
-   [:layout-item-v-sizing {:optional true} :keyword]
+   [:layout-item-h-sizing {:optional true} [:maybe :keyword]]
+   [:layout-item-v-sizing {:optional true} [:maybe :keyword]]
 
-   [:layout-item-min-w {:optional true} [:or :float :int]]
-   [:layout-item-max-w {:optional true} [:or :float :int]]
-   [:layout-item-min-h {:optional true} [:or :float :int]]
-   [:layout-item-max-h {:optional true} [:or :float :int]]])
+   [:layout-item-min-w {:optional true} schema:number-value]
+   [:layout-item-max-w {:optional true} schema:number-value]
+   [:layout-item-min-h {:optional true} schema:number-value]
+   [:layout-item-max-h {:optional true} schema:number-value]])
 
 (def ^:private schema:layout-size-constraints
   [:map
    [:values schema:layout-item-props-schema]
-   [:applied-tokens [:maybe [:map-of :keyword :string]]]
+   [:applied-tokens [:maybe [:map-of :keyword [:maybe [:or :string [:= :multiple]]]]]]
    [:ids [::sm/vec ::sm/uuid]]])
+
+;; The sizings that take min and max sizes: a fill item is clamped by its
+;; parent layout, a board fitting its content by its own layout
+(def ^:private constrained-sizing? #{:fill :auto})
 
 (mf/defc layout-size-constraints*
   {::mf/private true
@@ -589,7 +608,7 @@
 
     [:section {:class (stl/css :advanced-options)
                :aria-label "Layout item size constraints"}
-     (when (= (:layout-item-h-sizing values) :fill)
+     (when (constrained-sizing? (:layout-item-h-sizing values))
        [:div {:class (stl/css :horizontal-fill)}
         (if token-numeric-inputs
           [:> numeric-input-wrapper*
@@ -602,7 +621,6 @@
             :input-type :min-width
             :nillable true
             :applied-token applied-token-to-min-w
-            :tooltip-class (stl/css :tooltip-wrapper)
             :value min-w}]
 
           [:div {:class (stl/css :layout-item-min-w)
@@ -632,7 +650,6 @@
             :attr :layout-item-max-w
             :property (tr "workspace.options.layout-item.layout-item-max-w")
             :nillable true
-            :tooltip-class (stl/css :tooltip-wrapper)
             :applied-token applied-token-to-max-w
             :value max-w}]
 
@@ -651,7 +668,7 @@
              :value (get values :layout-item-max-w)
              :is-nillable true}]])])
 
-     (when (= v-sizing :fill)
+     (when (constrained-sizing? v-sizing)
        [:div {:class (stl/css :vertical-fill)}
         (if token-numeric-inputs
           [:> numeric-input-wrapper*
@@ -663,7 +680,6 @@
             :attr :layout-item-min-h
             :property (tr "workspace.options.layout-item.layout-item-min-h")
             :nillable true
-            :tooltip-class (stl/css :tooltip-wrapper)
 
             :applied-token applied-token-to-min-h
             :value min-h}]
@@ -694,7 +710,6 @@
             :attr :layout-item-max-h
             :property (tr "workspace.options.layout-item.layout-item-max-h")
             :nillable true
-            :tooltip-class (stl/css :tooltip-wrapper)
             :applied-token applied-token-to-max-h
             :value max-h}]
 
@@ -945,8 +960,8 @@
                                :ids ids
                                :on-change on-margin-change}])
 
-        (when (or (= h-sizing :fill)
-                  (= v-sizing :fill))
+        (when (or (constrained-sizing? h-sizing)
+                  (constrained-sizing? v-sizing))
           [:> layout-size-constraints* {:ids ids
                                         :values values
                                         :applied-tokens applied-tokens}])])]))

@@ -18,18 +18,17 @@
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.context :as ctx]
+   [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.foundations.assets.icon :as i]
    [app.main.ui.hooks :as h]
    [app.main.ui.hooks.resize :as r]
-   [app.main.ui.icons :as deprecated-icon]
    [app.main.ui.workspace.color-palette :refer [color-palette*]]
    [app.main.ui.workspace.color-palette-ctx-menu :refer [color-palette-ctx-menu*]]
    [app.main.ui.workspace.text-palette :refer [text-palette*]]
    [app.main.ui.workspace.text-palette-ctx-menu :refer [text-palette-ctx-menu*]]
    [app.util.dom :as dom]
    [app.util.i18n :refer [tr]]
-   [app.util.object :as obj]
    [app.util.timers :as ts]
-   [goog.events :as events]
    [okulary.core :as l]
    [rumext.v2 :as mf]))
 
@@ -59,7 +58,6 @@
         get-tt           #(sc/get-effective-tooltip % custom-shortcuts)
 
         read-only?     (mf/use-ctx ctx/workspace-read-only?)
-        container      (mf/use-ref nil)
 
         state*         (mf/use-state #(-> {:show-menu false}))
         state          (deref state*)
@@ -83,17 +81,15 @@
                 size]}
         (r/use-resize-hook :palette 72 54 80 :y true :bottom on-change-size)
 
-        on-resize
-        (mf/use-fn
-         (fn [_]
-           (let [dom   (mf/ref-val container)
-                 width (obj/get dom "clientWidth")]
-             (swap! state* assoc :width width))))
-
         on-close-menu
         (mf/use-fn
          (fn [_]
            (swap! state* assoc :show-menu false)))
+
+        on-toggle-menu
+        (mf/use-fn
+         (fn [_]
+           (swap! state* update :show-menu not)))
 
         on-select-palette
         (mf/use-fn
@@ -154,15 +150,6 @@
           (<= size 72) (stl/css :mid-palette)
           (<= size 80) (stl/css :big-palette))]
 
-    (mf/with-effect []
-      (let [key1 (events/listen js/window "resize" on-resize)]
-        #(events/unlistenByKey key1)))
-
-    (mf/with-layout-effect []
-      (let [dom     (mf/ref-val parent-ref)
-            width (obj/get dom "clientWidth")]
-        (swap! state* assoc :width width)))
-
     [:section {:class (stl/css :palette-wrapper)
                :id "palette-wrapper"
                :style  (calculate-palette-style rulers?)
@@ -182,29 +169,32 @@
         [:ul {:class (dm/str size-classname " " (stl/css-case :palette-btn-list true
                                                               :hidden-bts hide-palettes?))}
          [:li {:class (stl/css :palette-item)}
-          [:button {:title (tr "workspace.toolbar.color-palette" (get-tt :toggle-colorpalette))
-                    :aria-label (tr "workspace.toolbar.color-palette" (get-tt :toggle-colorpalette))
-                    :class (stl/css-case :palette-btn true
-                                         :selected color-palette?)
-                    :on-click on-select-color-palette}
-           deprecated-icon/drop-icon]]
+          [:> icon-button* {:variant "ghost"
+                            :aria-pressed (boolean color-palette?)
+                            :icon-size "s"
+                            :aria-label (tr "workspace.toolbar.color-palette" (get-tt :toggle-colorpalette))
+                            :icon i/drop
+                            :on-click on-select-color-palette}]]
 
          [:li {:class (stl/css :palette-item)}
-          [:button {:title (tr "workspace.toolbar.text-palette" (get-tt :toggle-textpalette))
-                    :aria-label (tr "workspace.toolbar.text-palette" (get-tt :toggle-textpalette))
-                    :class (stl/css-case :palette-btn true
-                                         :selected text-palette?)
-                    :on-click on-select-text-palette}
-           deprecated-icon/text-palette]]]
+          [:> icon-button* {:variant "ghost"
+                            :aria-pressed (boolean text-palette?)
+                            :icon-size "s"
+                            :aria-label (tr "workspace.toolbar.text-palette" (get-tt :toggle-textpalette))
+                            :icon i/text-palette
+                            :on-click on-select-text-palette}]]]
 
 
         (if any-palette?
           [:*
-           [:button {:class (stl/css :palette-actions)
-                     :on-click #(swap! state* update :show-menu not)}
-            deprecated-icon/menu]
-           [:div {:class (stl/css :palette)
-                  :ref container}
+           [:> icon-button* {:variant "ghost"
+                             :class (stl/css :palette-actions)
+                             :aria-label (tr "workspace.toolbar.palette-options")
+                             :aria-expanded (boolean show-menu?)
+                             :aria-haspopup "menu"
+                             :icon i/menu
+                             :on-click on-toggle-menu}]
+           [:div {:class (stl/css :palette)}
             (when text-palette?
               [:*
                [:> text-palette-ctx-menu* {:show-menu  show-menu?

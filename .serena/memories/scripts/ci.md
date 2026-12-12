@@ -1,70 +1,14 @@
-# CI (scripts/ci)
+# Local CI (`scripts/ci`)
 
-`scripts/ci` runs CI-style checks — lint, tests, format — for one or more
-monorepo modules and prints a per-task summary. It is the local equivalent
-of CI; use it to verify changes before declaring work done.
-
-It also exports `PENPOT_FLAGS` with `enable-backend-asserts` appended (keeping
-whatever the caller already set), which is what puts `clojure.core/assert`
-into the compiled test code. Prefer it over calling `clojure -M:dev:test` by
-hand for that reason alone: without the flag the suite passes while every
-assertion is compiled out. GitHub Actions sets the same flag.
-
-## When to use
-
-- After implementing or fixing code in a module: run its checks before
-  finishing (AGENTS.md: run the applicable lint and format checks).
-- When `common/` changed: validate its consumers too (frontend, backend,
-  exporter; see the dependency graph in `mem:critical-info`).
-- To fix formatting across a module (`--fix`) or repair delimiters
-  (`--paren-repair`) before linting.
-
-## How to use (CLI)
-
-Run from the repo root:
-
-```bash
-./scripts/ci MODULE...                  # lint + test + fmt per module
-./scripts/ci --all --no-test            # lint + fmt on all modules
-./scripts/ci --lint frontend            # lint only
-./scripts/ci --fix --no-test frontend   # format files, skip tests
-./scripts/ci --paren-repair --all       # fix delimiters in all Clojure modules
-./scripts/ci --dry-run --all            # preview what would run
-```
-
-Modules: `frontend backend common render-wasm exporter mcp plugins library`.
-
-Flags:
-
-- Default tasks: `lint`, `test`, `fmt` (format check; `--fix` formats
-  instead).
-- `--lint` / `--test` / `--fmt` run one task only; `--no-lint` /
-  `--no-test` / `--no-fmt` drop one task from the default set.
-- `--paren-repair` runs only the delimiter repair — it wraps
-  `scripts/paren-repair` over each module's Clojure/CLJS sources; see
-  `mem:scripts/paren-repair`.
-- `--all` selects every module; `--exclude MOD` drops one (repeatable).
-- `--fail-fast` stops at the first failure; `--quiet` suppresses failure
-  output; `--dry-run` prints commands without running; `--clean` removes
-  the log directory.
-
-## Logs and exit codes
-
-- Full output of every task: `.ci-logs/<module>-<task>.log`.
-- On failure the script prints the last 30 lines; the final summary lists
-  every failed `module:task` with its log path.
-- Exit code 0 when all selected tasks passed, 1 otherwise.
-- Diagnose failures by reading the log file — never pipe test output
-  through filters (AGENTS.md hard rule).
-
-## Notes
-
-- `mcp` has no lint task (shows as skipped). `render-wasm` uses `./lint`,
-  `./test`, and `cargo fmt`.
-- Exports `PENPOT_FLAGS` with `enable-backend-asserts` appended to any
-  existing value, so backend test runs compile in and exercise
-  precondition asserts; see `mem:backend/testing`.
-- Test tasks are long-running (backend: `clojure -M:dev:test`); use a
-  generous timeout when calling it from an agent shell.
-- Skill entry point: `.agents/skills/local-ci/SKILL.md`.
-- Testing principles and output discipline: `mem:testing`.
+- From the repo root, use `./scripts/ci MODULE...` for the selected modules' lint, tests and format check. Build is opt-in. Run `./scripts/ci --help` for flags, modules and commands; `--dry-run` previews them without executing. For test design and output discipline, read `mem:testing`.
+- Run the full task set (no task flags) at plan completion, on an explicit full-CI request, or for a `resolve-git-conflicts` step, which becomes a commit; during implementation select only the task and module you need.
+- Backend test tasks default to isolated services: pass `--isolated` to run them through `scripts/run-isolated` with private PostgreSQL and Valkey, a unique tenant, filesystem storage and temporary directory. `--postgres-version N` selects the major (18 by default, 16 available) and requires `--isolated`. Without it the task uses the existing test environment, which shares the cluster. See `mem:backend/testing` for the rule, prerequisites, concurrency and recovery; isolated runs write to a unique `.ci-logs/isolated-<id>/` directory.
+- Pass every changed module. A `common` change can affect frontend, backend, exporter and library; select affected consumers too. Backend lint includes common sources but its format task does not check common, so include `common` explicitly.
+- The script appends `enable-backend-asserts` to `PENPOT_FLAGS`. Backend assertions are selected when code loads; running tests without the flag can compile them out. See `mem:backend/testing`.
+- For the backend edit-and-rerun loop use the warm test JVM; `./scripts/ci --test --isolated backend` runs cold Kaocha for CI parity and replaying a CI order. See `mem:backend/testing`.
+- The library test task builds its bundle before running tests, like GitHub CI. Direct `pnpm run test` does not rebuild it; see `mem:library/core`. Library format checks and fixes use `check-fmt` and `fmt`, not the `:clj` variants.
+- `--build` uses module build commands but does not run by default or package deployable bundles. The frontend build creates a timestamp-based version tag and builds its WASM, Shadow modules and assets under the same versioned path. It avoids some cache-clearing wrappers; consult the command in `scripts/ci` rather than assuming every module's build has identical behavior. Native WASM build scripts serialize through a lock, but manual Cargo commands do not; see `mem:render-wasm/core`.
+- The `shared.js` and `.wasm` files under `frontend/` and `exporter/` are gitignored build output. Both builds start with `build:wasm`, so `--build` works in a clean checkout; `render-wasm` is first in `ALL_MODULES`.
+- `mcp` and `media-processor` have no lint task and are reported as skipped. The exporter test task supplies a fallback test secret when absent. `scripts/test_ci.py` tests orchestrator wiring and dry runs, not the module builds themselves.
+- Full task logs are in `.ci-logs/<module>-<task>.log`; inspect them after failure and do not pipe test output directly to filters. `--dry-run` executes no tasks. For long full-module runs allow ample time. The `local-ci` skill is the verification entry point.
+- Output is colored only when stdout is a terminal, `NO_COLOR` is unset and `TERM` is not `dumb`. Pipes, redirected logs and agent runs get plain text, so escape sequences never reach a log file.

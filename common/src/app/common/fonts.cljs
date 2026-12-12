@@ -158,8 +158,12 @@
 ;;
 ;; Which scripts/emoji a text uses and which (google) fallback fonts cover them.
 
+;; Color-emoji load: SMP emoji, U+FE0F, and BMP Emoji_Presentation=Yes.
+;; Text-default symbols (♥ ☀ ✔ …) use :symbols / :symbols-2 instead.
+;; SMP arms follow historical emoji blocks used for Color Emoji upload.
+;; BMP arm is Unicode Emoji_Presentation=Yes only (no text-default ❤ U+2764).
 (def ^:private emoji-pattern
-  #"(?:\uD83C[\uDDE6-\uDDFF]\uD83C[\uDDE6-\uDDFF])|(?:\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDEFF])|(?:\uD83E[\uDD00-\uDDFF])|(?:\uD83D[\uDE80-\uDEFF]|\uD83E[\uDC00-\uDCFF])|(?:\uD83E[\uDE70-\uDFFF])|[\u2600-\u26FF\u2700-\u27BF\u2300-\u23FF\u2B00-\u2BFF]")
+  #"(?:\uD83C[\uDDE6-\uDDFF]\uD83C[\uDDE6-\uDDFF])|(?:\uD83C[\uDC00-\uDFFF]|\uD83D[\uDC00-\uDEFF])|(?:\uD83E[\uDD00-\uDDFF])|(?:\uD83D[\uDE80-\uDEFF]|\uD83E[\uDC00-\uDCFF])|(?:\uD83E[\uDE70-\uDFFF])|\uFE0F|[\u231A\u231B\u23E9-\u23EC\u23F0\u23F3\u25FD\u25FE\u2614\u2615\u2648-\u2653\u267F\u2693\u26A1\u26AA\u26AB\u26BD\u26BE\u26C4\u26C5\u26CE\u26D4\u26EA\u26F2\u26F3\u26F5\u26FA\u26FD\u2705\u270A\u270B\u2728\u274C\u274E\u2753-\u2755\u2757\u2795-\u2797\u27B0\u27BF\u2B1B\u2B1C\u2B50\u2B55]")
 
 (def ^:private unicode-ranges
   {:japanese    #"[\u3040-\u30FF\u31F0-\u31FF\uFF66-\uFF9F]"
@@ -213,11 +217,18 @@
    ;; SMP: Mahjong/Domino/Playing Cards (U+1F000-1F0FF), Supplemental Arrows-C (U+1F800-1F8FF),
    ;;      Legacy Computing Symbols (U+1FB00-1FBFF)
    :symbols-2   #"[\u2190-\u21FF\u2200-\u22FF\u2300-\u23FF\u25A0-\u25FF\u2600-\u26FF\u2700-\u27BF\u2B00-\u2BFF]|\uD83C[\uDC00-\uDCFF]|\uD83E[\uDC00-\uDCFF\uDF00-\uDFFF]"
-   :music       #"[\u2669-\u267B]|\uD834[\uDD00-\uDD1F]"})
+   :music       #"[\u2669-\u267B]|\uD834[\uDD00-\uDD1F]"
+   ;; Arrows, Mathematical Operators, Misc Mathematical Symbols A/B, Supplemental
+   ;; Arrows A/B, Supplemental Math Operators: the Symbols fonts lack most of them
+   :math        #"[\u2190-\u21FF\u2200-\u22FF\u27C0-\u27FF\u2900-\u2AFF]"
+   ;; Letterlike Symbols (ℝ, ℕ, ℃, ™, ...)
+   :letterlike  #"[\u2100-\u214F]"})
 
-(defn contains-emoji? [text]
-  (let [result (re-find emoji-pattern text)]
-    (boolean result)))
+(defn contains-emoji?
+  "True when `text` needs Noto Color Emoji. Text-default symbols without
+  U+FE0F do not count; those use :symbols language fallbacks."
+  [text]
+  (boolean (re-find emoji-pattern text)))
 
 (defn collect-used-languages
   [used text]
@@ -292,7 +303,9 @@
    :meroitic    {:font-id "gfont-noto-sans-meroitic"      :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}
    :symbols     {:font-id "gfont-noto-sans-symbols"       :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}
    :symbols-2   {:font-id "gfont-noto-sans-symbols-2"     :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}
-   :music       {:font-id "gfont-noto-music"              :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}})
+   :music       {:font-id "gfont-noto-music"              :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}
+   :math        {:font-id "gfont-noto-sans-math"          :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}
+   :letterlike  {:font-id "gfont-noto-sans"               :font-variant-id "regular" :style 0 :weight 400 :is-fallback true}})
 
 (defn add-noto-fonts [fonts languages]
   (reduce (fn [acc lang]

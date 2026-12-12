@@ -12,17 +12,20 @@
    [app.config :as cf]
    [app.main.data.auth :as da]
    [app.main.data.event :as ev]
+   [app.main.data.helpers :as dsh]
    [app.main.data.modal :as modal]
    [app.main.data.nitrate :as dnt]
    [app.main.data.notifications :as ntf]
    [app.main.data.workspace :as-alias dw]
+   [app.main.features :as features]
    [app.main.repo :as rp]
    [app.main.router :as rt]
    [app.main.store :as st]
    [app.main.worker]
    [app.util.dom :as dom]
    [app.util.globals :as g]
-   [app.util.i18n :refer [tr]]
+   [app.util.http :as http]
+   [app.util.i18n :as i18n :refer [tr]]
    [app.util.timers :as ts]
    [app.util.webapi :as wapi]
    [beicon.v2.core :as rx]
@@ -63,9 +66,11 @@
 ;; "$cljs$cst$" and "is undefined" or "is null".
 
 (defn stale-asset-error?
-  "Returns true if the error matches the signature of a cross-build
-  module mismatch. Two distinct patterns can appear depending on which
-  cross-module reference is accessed first:
+  "Returns true if the error matches a cross-build module mismatch or
+  a browser failure to load a dynamic import.
+
+  Two mismatch patterns can appear depending on which cross-module
+  reference is accessed first:
 
   1. Keyword constants  – names contain '$cljs$cst$'; these arise when a
      compiled keyword defined in shared.js is absent in the version of
@@ -78,19 +83,22 @@
      instaparse crash: 'Cannot read properties of undefined (reading
      \\'$cljs$core$IFn$_invoke$arity$1$\\')').
 
-  Both patterns are symptoms of the same split-brain deployment
-  scenario (browser has JS chunks from two different builds) and
-  should trigger a hard page reload."
+  Dynamic imports can also fail when a deployment removes the old
+  build's assets. The same browser messages can have other causes;
+  throttled-reload limits repeated reloads."
   [cause]
   (when (some? cause)
     (let [message (ex-message cause)]
       (and (string? message)
-           (or (str/includes? message "$cljs$cst$")
-               (str/includes? message "$cljs$core$I"))
-           (or (str/includes? message "is undefined")
-               (str/includes? message "is null")
-               (str/includes? message "is not a function")
-               (str/includes? message "Cannot read properties of undefined"))))))
+           (or (str/includes? message "Failed to fetch dynamically imported module")
+               (str/includes? message "error loading dynamically imported module")
+               (str/includes? message "Importing a module script failed")
+               (and (or (str/includes? message "$cljs$cst$")
+                        (str/includes? message "$cljs$core$I"))
+                    (or (str/includes? message "is undefined")
+                        (str/includes? message "is null")
+                        (str/includes? message "is not a function")
+                        (str/includes? message "Cannot read properties of undefined"))))))))
 
 (defn exception->error-data
   [cause]
@@ -99,6 +107,40 @@
         (assoc :hint (or (:hint data) (ex-message cause)))
         (assoc ::instance cause)
         (assoc ::trace (.-stack cause)))))
+
+;; Events in flight when each exception was caught, as report lines
+(defonce ^:private in-flight-by-cause (js/WeakMap.))
+
+;; Events kept from each end of a long in-flight list
+(def ^:private in-flight-edge-size 10)
+
+(defn- in-flight-lines
+  "Report lines for the in-flight `events`, outermost first; a long list
+  keeps only both ends."
+  [events]
+  (let [total (count events)
+        size  in-flight-edge-size]
+    (if (<= total (* 2 size))
+      (mapv ptk/repr-event events)
+      (-> []
+          (into (map ptk/repr-event) (take size events))
+          (conj (str "... " (- total (* 2 size)) " more ..."))
+          (into (map ptk/repr-event) (take-last size events))))))
+
+(defn- record-in-flight!
+  "Keeps the events the store is processing for the report of `cause`.
+  Runs synchronously on the error path: when an event's `update`, `effect`
+  or synchronous `watch` throws, the last line is that event. When a
+  `watch` pipeline fails on a value from the store stream, the store has
+  already finished that value, so the lines show the events that emitted
+  it, not the event that owns the pipeline."
+  [cause]
+  (try
+    (when (ex/exception? cause)
+      (when-let [events (not-empty (ptk/in-flight-events st/state))]
+        (.set in-flight-by-cause cause (in-flight-lines events))))
+    (catch :default _
+      nil)))
 
 (defn on-error
   "A general purpose error handler.
@@ -114,6 +156,7 @@
       (ex/print-throwable error))
     (do
       (vreset! handling-error? true)
+      (record-in-flight! (if (map? error) (::instance error) error))
       (try
         (if (map? error)
           (ptk/handle-error error)
@@ -157,7 +200,7 @@
       (println "Context:")
       (println "--------------------")
       (println "Timestamp:" (ct/format-inst (ct/now) :rfc1123))
-      (println "Hint:     " (or (:hint data) (ex-message cause) "--"))
+      (println "Hint:     " (or (ex/get-hint cause) "--"))
       (println "Prof ID:  " (str (or profile-id "--")))
       (println "Team ID:  " (str (or team-id "--")))
       (when-let [file-id (or (:file-id data) file-id)]
@@ -166,8 +209,9 @@
       (println "HREF:     " (rt/get-current-href)))))
 
 (defn- generate-full-report
-  "Complete report: context, formatted throwable (including `ex-data`) and the
-  last events."
+  "Complete report: context, formatted throwable (including `ex-data`), the
+  events in flight when the error was caught (when recorded) and the last
+  events."
   [cause]
   (with-out-str
     (print (report-context cause))
@@ -176,6 +220,12 @@
     (println
      (ex/format-throwable cause))
     (println)
+
+    (when-let [lines (.get in-flight-by-cause cause)]
+      (println "Events in flight when the error was caught (outermost first):")
+      (println "--------------------")
+      (run! println lines)
+      (println))
 
     (println "Last events:")
     (println "--------------------")
@@ -202,9 +252,9 @@
   "Build the report string for `cause`.
 
   `:format` selects the payload: `:full` (default) includes the formatted
-  throwable and the last events; `:compact` keeps only the context and the
-  error type/code/uri, for environment failures. The option is accepted both
-  as keyword arguments and as a trailing map."
+  throwable, the in-flight and the last events; `:compact` keeps only the
+  context and the error type/code/uri, for environment failures. The option
+  is accepted both as keyword arguments and as a trailing map."
   [cause & {:keys [format] :or {format :full}}]
   (try
     (case format
@@ -367,7 +417,8 @@
               :hint hint
               :href (rt/get-current-href)
               :report report
-              :occurrences occurrences})))
+              :occurrences occurrences
+              :renderer (features/get-active-renderer @st/state)})))
 
 (defn submit-report
   "Report the error report to the audit log subsystem, subject to the
@@ -391,6 +442,93 @@
                     (if (fn? report) (report) report)
                     hint
                     occurrences))))
+
+(def ^:private update-loop-observe-ms
+  "Time the scheduler trips are counted after the first one, so the report
+  tells a loop that goes on (many trips) from a long chain of updates that
+  ends (one trip)."
+  5000)
+
+(def ^:private update-loop-stack-lines
+  "Lines kept from the stack of the last trip."
+  25)
+
+(defonce ^:private update-loop-warned-at
+  (volatile! 0))
+
+;; The trips counted since the first one of the current report, or nil
+(defonce ^:private update-loop-run
+  (volatile! nil))
+
+(defn- current-stack
+  []
+  (.-stack (js/Error.)))
+
+(defn- stack-head
+  [stack]
+  (some->> (str/lines stack)
+           (take update-loop-stack-lines)
+           (str/join "\n")))
+
+(defn- report-update-loop
+  []
+  (try
+    (when-let [{:keys [rounds trips stack last-stack events objects]} @update-loop-run]
+      (vreset! update-loop-run nil)
+      (let [cause (ex-info "update loop throttled"
+                           (cond-> {:type :internal
+                                    :code :update-loop-throttled
+                                    :rounds rounds
+                                    :trips trips
+                                    :observed-ms update-loop-observe-ms}
+                             (some? objects)
+                             (assoc :page-objects objects)
+
+                             (some? last-stack)
+                             (assoc :last-trip-stack (stack-head last-stack))))]
+        ;; The trace must show where the first trip happened, not this
+        ;; delayed call.
+        (set! (.-stack cause) stack)
+        (when (seq events)
+          (.set in-flight-by-cause cause (in-flight-lines events)))
+        (submit-report :event-name "unhandled-exception"
+                       :hint (ex-message cause)
+                       :report (fn [] (generate-report cause))
+                       :cause cause)))
+    (catch :default _
+      nil)))
+
+(defn on-update-loop
+  "Handler for the rumext update scheduler trips: logs the throttled
+  update loop and reports it as an unhandled exception with the events
+  being processed, at most once per `report-window-ms`. The report waits
+  `update-loop-observe-ms` and counts the trips meanwhile. Runs inside
+  store watchers and effect bodies, so it never throws."
+  [{:keys [rounds]}]
+  (try
+    (if (some? @update-loop-run)
+      (vswap! update-loop-run #(-> %
+                                   (update :trips inc)
+                                   (assoc :last-stack (current-stack))))
+      (let [now (inst-ms (ct/now))]
+        (when (>= (- now @update-loop-warned-at) report-window-ms)
+          (vreset! update-loop-warned-at now)
+          (let [events (ptk/in-flight-events st/state)]
+            (.warn js/console "[update-scheduler] update loop throttled; in-flight events:"
+                   (into-array (map ptk/repr-event events)))
+            (vreset! update-loop-run
+                     {:rounds rounds
+                      :trips 1
+                      :stack (current-stack)
+                      :events events
+                      :objects (some-> (dsh/lookup-page-objects @st/state) count)})
+            ;; Report outside the loop that tripped the scheduler, as an
+            ;; unhandled exception: a throttled loop is an application
+            ;; defect, so it must reach the error reports and alerts, not
+            ;; only audit.
+            (ts/schedule update-loop-observe-ms report-update-loop)))))
+    (catch :default _
+      nil)))
 
 (defn- download-report!
   [report event]
@@ -430,6 +568,8 @@
 (defn flash
   "Show error notification banner and emit error report.
   A nil timeout keeps the notification visible until dismissed or replaced.
+  A `:tag` lets the notification be hidden later by that tag. `:level`
+  defaults to `:error`.
 
   The payload format is derived from the cause: environment failures get a
   compact report. The audit event name is the canonical one requested by
@@ -460,8 +600,8 @@
   synchronously from inside an error handler creates a re-entrant
   event-processing cycle that can exhaust the JS call stack
   (RangeError: Maximum call stack size exceeded)."
-  [& {:keys [type hint cause timeout report-link?]
-      :or {type :handled timeout 5000}}]
+  [& {:keys [type hint cause timeout tag report-link? links level]
+      :or {type :handled timeout 5000 level :error}}]
   (js/Promise.
    (fn [resolve _reject]
      (ts/schedule
@@ -473,16 +613,26 @@
               link-report (when report-link?
                             (or report
                                 (when (ex/exception? cause)
-                                  (generate-report cause {:format (report-format cause)}))))]
+                                  (generate-report cause {:format (report-format cause)}))))
+              ;; The download link comes first because `:report-link?` is
+              ;; what puts the report on the toast at all; caller links are
+              ;; the recovery actions and follow it.
+              all-links   (cond-> []
+                            link-report
+                            (conj {:label (tr "labels.download" "report.txt")
+                                   :callback (partial download-report! link-report)})
+                            (seq links) (into links))]
           (try (st/emit!
                 (ntf/show
                  (cond-> {:content (or ^boolean hint (tr "errors.generic"))
                           :type :toast
-                          :level :error
+                          :level level
                           :timeout timeout}
-                   link-report
-                   (assoc :links [{:label (tr "labels.download" "report.txt")
-                                   :callback (partial download-report! link-report)}]))))
+                   (some? tag)
+                   (assoc :tag tag)
+
+                   (seq all-links)
+                   (assoc :links all-links))))
                (catch :default err
                  (.error js/console "error on emitting toast" err)))
           (resolve report)))))))
@@ -498,6 +648,15 @@
          :type :handled
          :hint (tr "errors.connection-error")))
 
+(defn- handle-transport-error
+  "Reports a failure whose answer did not come from the backend. These affect
+  one request and pass on their own, so the user keeps the page and gets a
+  toast."
+  [error prefix]
+  (when-let [cause (::instance error)]
+    (ex/print-throwable cause :prefix prefix))
+  (flash :cause (::instance error) :type :handled))
+
 (defmethod ptk/handle-error :network
   [error]
   ;; Transient network errors (e.g. lost connectivity, DNS failure)
@@ -511,10 +670,24 @@
   ;; that would report it as an unhandled application error.
   (handle-connectivity-error error "Offline Error"))
 
+(defmethod ptk/handle-error :gateway-error
+  [error]
+  (handle-connectivity-error error "Gateway Error"))
+
+(defmethod ptk/handle-error :rate-limit
+  [error]
+  (handle-transport-error error "Rate Limit Error"))
+
+(defmethod ptk/handle-error :unexpected-response
+  [error]
+  (handle-transport-error error "Unexpected Response"))
+
 (def ^:private delegated-persistence-types
   "Save failure causes routed to their own error handler: retaining the
-  changes cannot resolve them."
-  #{:authentication :not-found})
+  changes cannot resolve them. A save answered not-found (file gone, edit
+  rights lost, missing data) is not here: it keeps the workspace open and
+  notifies like any other failed save."
+  #{:authentication})
 
 (defn- delegated-persistence-failure?
   [{:keys [type cause-type code]}]
@@ -523,18 +696,84 @@
       ;; The retained changes no longer apply to the restored version.
       (= :vern-conflict code)))
 
+(def ^:private unhandled-persistence-types
+  "Save failure causes that are application defects, not expected
+  outcomes: the client asked for something the server refused, or the
+  server or our own code broke. They must reach the internal reports and
+  the alerts, so they are reported as unhandled.
+  Environment failures are deliberately absent: the user's connection is
+  not our bug, and they land here once the retry budget is spent.
+  `:assertion` is absent on purpose too, because its own handler already
+  reports it as handled."
+  #{:validation :server-error :internal})
+
+(defn- persistence-report-type
+  "The audit event name a save failure gets. `persistence-failed` wraps the
+  original cause under `:type :persistence` and keeps the real type in
+  `:cause-type`, so `:cause-type` wins: reading `:type` alone would match the
+  wrapper and never the cause."
+  [{:keys [type cause-type]}]
+  (if (contains? unhandled-persistence-types (or cause-type type))
+    :unhandled
+    :handled))
+
+(defn- reload-page-link
+  "Recovery action for a save failure: reload the window.
+
+  Persistence stops for the session once a save fails terminally, and
+  reloading is the only way to get a fresh one without the user having to
+  know they can also leave the file and come back. `location.reload` is the
+  pattern used elsewhere in the app for a full restart."
+  []
+  {:label (tr "labels.reload-page")
+   :callback (fn [event]
+               (dom/prevent-default event)
+               (js/location.reload))})
+
+(def persistence-failed-tag
+  "Tag of the save failure notification, hidden once a save lands."
+  :persistence-failed)
+
 (defn flash-persistence
-  [cause]
+  "Notifies a save failure. With `:retrying` the failure is transient and
+  the queue keeps trying in the background, so the toast says the changes
+  are kept and offers no reload, which would lose them. `:busy` tells that
+  the server was too busy, not out of reach."
+  [cause & {:keys [retrying busy]}]
   (let [data (ex-data cause)]
-    (if (delegated-persistence-failure? data)
+    (cond
+      (delegated-persistence-failure? data)
       ;; The persistence state wraps the failure and records the original
       ;; type under :cause-type; dispatch on it to reach the cause's handler.
       (on-error (-> (exception->error-data cause)
                     (assoc :type (or (:cause-type data) (:type data)))))
+
+      retrying
       (flash :cause cause
-             :type :handled
+             :type (persistence-report-type data)
              :timeout nil
+             :tag persistence-failed-tag
              :report-link? true
+             :hint (if busy
+                     (tr "errors.save-still-retrying-busy")
+                     (tr "errors.save-still-retrying")))
+
+      (= :save-permission-denied (:code data))
+      (flash :cause cause
+             :type (persistence-report-type data)
+             :timeout nil
+             :tag persistence-failed-tag
+             :report-link? true
+             :links [(reload-page-link)]
+             :hint (tr "errors.save-permission-lost" (i18n/c (:unsaved-commits data 0))))
+
+      :else
+      (flash :cause cause
+             :type (persistence-report-type data)
+             :timeout nil
+             :tag persistence-failed-tag
+             :report-link? true
+             :links [(reload-page-link)]
              :hint (tr "errors.save-failed")))))
 
 (defmethod ptk/handle-error :persistence
@@ -559,17 +798,41 @@
       (ex/print-throwable cause :prefix "Unexpected Error")
       (flash :cause cause :type :unhandled))))
 
+(def recoverable-wasm-codes
+  "WASM error codes that show a toast; any other code shows the error page."
+  #{:non-blocking :wasm-reload-context-failure :viewer-canvas-failed})
+
 (defmethod ptk/handle-error :wasm-error
   [error]
   (when-let [cause (::instance error)]
     (ex/print-throwable cause)
-    (let [code (get error :code)]
-      (cond
-        (= code :panic)
-        (st/emit! (rt/assign-exception error))
+    (if (contains? recoverable-wasm-codes (:code error))
+      (flash :type :handled :cause cause)
+      (st/emit! (rt/assign-exception error)))))
 
-        :else
-        (flash :type :handled :cause cause)))))
+(defn- handle-wasm-effect-error
+  [cause]
+  (let [{:keys [type code]} (ex-data cause)]
+    (if (and (= type :wasm-error) (contains? recoverable-wasm-codes code))
+      (on-error cause)
+      (throw cause))))
+
+(defn wrap-wasm-effect
+  "Runs the React effect fn `f` and guards the cleanup fn it returns: a
+  recoverable WASM error goes to `on-error`, any other error is rethrown."
+  [f]
+  (let [result (try
+                 (f)
+                 (catch :default cause
+                   (handle-wasm-effect-error cause)
+                   nil))]
+    (if (fn? result)
+      (fn []
+        (try
+          (result)
+          (catch :default cause
+            (handle-wasm-effect-error cause))))
+      result)))
 
 ;; We receive a explicit authentication error; If the uri is for
 ;; workspace, dashboard, viewer or settings, then assign the exception
@@ -627,11 +890,11 @@
   [{:keys [organization-id team-id] :as error}]
   (when-not @sso-renewal-pending?
     (vreset! sso-renewal-pending? true)
-    (let [dest-url (rt/get-current-href)]
+    (let [query-string (rt/get-current-query-string)]
       (->> (dnt/check-organization-sso
             {:organization-id organization-id
              :team-id team-id
-             :dest-url dest-url})
+             :query-string query-string})
            ;; Release the guard however the check ends, including an
            ;; unsubscription or a completion without a result: a stuck guard
            ;; would silently drop every later rejection.
@@ -929,6 +1192,24 @@
                (and (some? (seq frames))
                     (not (some located-frame? frames))))))))
 
+;; Inkeep's widget throws the same readonly-property failure in Safari and
+;; Chrome, but each browser gives it a different message and stack format.
+(def ^:private inkeep-readonly-messages
+  #{"Attempted to assign to readonly property."
+    "Cannot assign to read only property 'constructor' of object '[object Object]'"})
+
+(def ^:private inkeep-insert-before-frame-rx
+  #"^(?:insertBefore@https://unpkg\.com/@inkeep/cxkit-js@0\.5\.119/dist/embed\.js:\d+:\d+|at Object\.insertBefore \(https://unpkg\.com/@inkeep/cxkit-js@0\.5\.119/dist/embed\.js:\d+:\d+\))$")
+
+(defn- inkeep-readonly-error?
+  [cause]
+  (let [stack (.-stack ^js cause)]
+    (and (= (.-name ^js cause) "TypeError")
+         (contains? inkeep-readonly-messages (ex-message cause))
+         (string? stack)
+         (boolean (some->> (first (stack-frames stack))
+                           (re-find inkeep-insert-before-frame-rx))))))
+
 (defn is-ignorable-exception?
   "True when the error is known to be harmless (browser extensions, injected
    third-party code, analytics, React/extension DOM conflicts, etc.) and
@@ -938,6 +1219,7 @@
     (or (from-extension? cause)
         (from-posthog? cause)
         (from-injected-code? cause)
+        (inkeep-readonly-error? cause)
         (= message "Possible side-effect in debug-evaluate")
         (= message "Unexpected end of input")
         (str/starts-with? message "invalid props on component")
@@ -977,6 +1259,15 @@
         (and (= (.-name ^js cause) "NotFoundError")
              (str/includes? message "removeChild")))))
 
+(defn network-failure->error
+  "Wrap a raw network TypeError as a connectivity error, so it is reported
+  as an environment failure instead of an application crash."
+  [cause]
+  (ex-info (ex-message cause)
+           {:type (if (false? (.-onLine ^js g/navigator)) :offline :network)
+            :hint "unable to perform fetch operation"}
+           cause))
+
 (defn- from-plugin?
   "Check if the error is marked as originating from plugin code. The
   plugin runtime tracks plugin errors in a WeakMap, which works even
@@ -987,14 +1278,13 @@
     (catch :default _
       false)))
 
-(defonce uncaught-error-handler
+(defn install-uncaught-error-handler
+  "Install global error listeners and return a function that removes them."
+  []
   (letfn [(on-unhandled-error [event]
             (.preventDefault ^js event)
             (when-let [cause (unchecked-get event "error")]
               (cond
-                (stale-asset-error? cause)
-                (cf/throttled-reload :reason (ex-message cause))
-
                 ;; Plugin errors: log to console and ignore
                 (from-plugin? cause)
                 (ex/print-throwable cause :prefix "Plugin Error")
@@ -1002,6 +1292,13 @@
                 ;; Other ignorable exceptions: ignore silently
                 (is-ignorable-exception? cause)
                 nil
+
+                (stale-asset-error? cause)
+                (cf/throttled-reload :reason (ex-message cause))
+
+                ;; Raw fetch failures: connectivity, not a crash
+                (http/network-failure? cause)
+                (on-error (network-failure->error cause))
 
                 ;; All other errors: show exception page
                 :else
@@ -1019,9 +1316,6 @@
             (.preventDefault ^js event)
             (when-let [cause (unchecked-get event "reason")]
               (cond
-                (stale-asset-error? cause)
-                (cf/throttled-reload :reason (ex-message cause))
-
                 ;; Plugin errors: log to console and ignore
                 (from-plugin? cause)
                 (ex/print-throwable cause :prefix "Plugin Error")
@@ -1029,6 +1323,13 @@
                 ;; Other ignorable exceptions: ignore silently
                 (is-ignorable-exception? cause)
                 nil
+
+                (stale-asset-error? cause)
+                (cf/throttled-reload :reason (ex-message cause))
+
+                ;; Raw fetch failures: connectivity, not a crash
+                (http/network-failure? cause)
+                (on-error (network-failure->error cause))
 
                 ;; All other errors: show exception page
                 :else
@@ -1046,3 +1347,6 @@
     (fn []
       (.removeEventListener g/window "error" on-unhandled-error)
       (.removeEventListener g/window "unhandledrejection" on-unhandled-rejection))))
+
+(defonce uncaught-error-handler
+  (install-uncaught-error-handler))

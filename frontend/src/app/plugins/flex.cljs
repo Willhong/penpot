@@ -358,6 +358,9 @@
           (not (r/check-permission plugin-id "content:write"))
           (u/not-valid plugin-id :appendChild "Plugin doesn't have 'content:write' permission")
 
+          (u/non-main-into-variant-container? shape child)
+          (u/not-valid plugin-id :appendChild "Only main instances can be added to a variant container")
+
           :else
           (st/emit!
            (dwsh/relocate-shapes #{child-id} id index)
@@ -382,7 +385,7 @@
            (u/not-valid plugin-id :horizontalSizing "Cannot modify a page that is not currently active")
 
            :else
-           (st/emit! (dwsl/update-layout #{id} {:layout-item-h-sizing value})))))}
+           (st/emit! (dwsl/update-layout-child #{id} {:layout-item-h-sizing value})))))}
 
     :verticalSizing
     {:this true
@@ -401,7 +404,7 @@
            (u/not-valid plugin-id :verticalSizing "Cannot modify a page that is not currently active")
 
            :else
-           (st/emit! (dwsl/update-layout #{id} {:layout-item-v-sizing value})))))}))
+           (st/emit! (dwsl/update-layout-child #{id} {:layout-item-v-sizing value})))))}))
 
 (defn layout-child-proxy? [p]
   (obj/type-of? p "LayoutChildProxy"))
@@ -430,7 +433,7 @@
          (u/not-valid plugin-id :absolute "Cannot modify a page that is not currently active")
 
          :else
-         (st/emit! (dwsl/update-layout #{id} {:layout-item-absolute value}))))}
+         (st/emit! (dwsl/update-layout-child #{id} {:layout-item-absolute value}))))}
 
     :zIndex
     {:this true

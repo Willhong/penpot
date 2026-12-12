@@ -37,12 +37,12 @@ options:
 | Target     | Tuned for | Cargo profile     | Consumed by                    |
 | ---------- | --------- | ----------------- | ------------------------------ |
 | `frontend` | speed     | `release` (`-O3`) | `frontend/resources/public/js` |
-| `export`   | size      | `size` (`-Oz`)    | `exporter/resources/wasm`      |
+| `exporter` | size      | `size` (`-Oz`)    | `exporter/resources/wasm`      |
 
 ```sh
 ./build            # both targets, frontend first
 ./build frontend   # workspace / viewer renderer
-./build export     # headless exporter renderer
+./build exporter   # headless exporter renderer
 ```
 
 `./watch` still follows a single target (`frontend` unless you pass one),
@@ -51,6 +51,12 @@ since watching both would rebuild twice on every keystroke.
 Each target keeps its own `CARGO_TARGET_DIR` (`target/<target>`), so switching
 between them does not invalidate the other's cache. Set `BUILD_MODE=release`
 (or `NODE_ENV=production`) for an optimized build; the default is `debug`.
+
+Set `PENPOT_WASM_PREPARED=1` when the pinned Rust toolchain is selected, its
+Emscripten target is installed, and this package's Node dependencies are
+installed. `./build`, `./test`, `./lint` and `./fmt` then skip `rustup` setup
+and `pnpm install`. Benchmark preparation sets this flag for each retained
+build.
 
 ### Serialize builds in one checkout
 

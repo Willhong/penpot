@@ -335,6 +335,9 @@
 (def workspace-read-only?
   (l/derived :read-only? workspace-global))
 
+(def persistence-lock
+  (l/derived :persistence-lock workspace-global))
+
 (def workspace-paddings-selected
   (l/derived :paddings-selected workspace-global))
 
@@ -388,14 +391,8 @@
 (def workspace-frames
   (l/derived ctt/get-frames workspace-page-objects =))
 
-(def workspace-editor
-  (l/derived :workspace-editor st/state))
-
 (def workspace-editor-state
   (l/derived :workspace-editor-state st/state))
-
-(def workspace-v2-editor-state
-  (l/derived :workspace-v2-editor-state st/state))
 
 (def workspace-modifiers
   (l/derived :workspace-modifiers st/state))
@@ -407,6 +404,11 @@
   (let [a (atom nil)]
     (rx/sub! ms/wasm-modifiers #(reset! a %))
     a))
+
+(def workspace-wasm-props
+  "Property changes carried by the WASM modifier previews, like the
+  image fill updates of the crop resize."
+  (l/derived :wasm-props st/state))
 
 (def ^:private workspace-modifiers-with-objects
   (l/derived
@@ -440,9 +442,6 @@
 (defn workspace-modifiers-by-frame-id
   [frame-id]
   (l/derived #(get % frame-id) workspace-frame-modifiers =))
-
-(def workspace-clipboard-style
-  (l/derived :clipboard-style workspace-global))
 
 (defn select-bool-children [id]
   (l/derived #(dsh/select-bool-children % id) st/state =))
@@ -609,6 +608,8 @@
 
 (defn workspace-thumbnail-by-id
   [object-id]
+  ;; Resolving a media id builds a new map on each read; compare by
+  ;; value so subscribers do not re-render on every store change.
   (l/derived
    (fn [state]
      (when-let [entry (dm/get-in state [:thumbnails object-id])]
@@ -616,7 +617,8 @@
          (and (:uri entry)
               (not (resolved-uri? (:uri entry))))
          (update :uri cf/resolve-media))))
-   st/state))
+   st/state
+   =))
 
 (def workspace-text-modifier
   (l/derived :workspace-text-modifier st/state))

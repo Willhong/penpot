@@ -7,6 +7,7 @@
 (ns backend-tests.http-middleware-test
   (:require
    [app.common.exceptions :as ex]
+   [app.common.json :as json]
    [app.common.time :as ct]
    [app.common.uuid :as uuid]
    [app.config :as cf]
@@ -16,9 +17,11 @@
    [app.http.errors :as http-errors]
    [app.http.middleware :as mw]
    [app.http.session :as session]
-   [app.main :as-alias main]
+   [app.main :as main]
+   [app.metrics :as mtx]
    [app.rpc :as-alias rpc]
    [app.rpc.commands.access-token]
+   [app.storage.schema :as stsch]
    [app.tokens :as tokens]
    [backend-tests.helpers :as th]
    [clojure.string :as str]
@@ -28,9 +31,12 @@
    [yetti.request :as yreq]
    [yetti.response :as yres])
   (:import
+   io.prometheus.client.CollectorRegistry
    io.undertow.server.RequestTooBigException))
 
-(t/use-fixtures :once th/state-init)
+(t/use-fixtures :once (t/compose-fixtures
+                       (partial th/init-config [:enable-access-tokens])
+                       th/init-system))
 (t/use-fixtures :each th/database-reset)
 
 (t/deftest auth-middleware-1
@@ -102,7 +108,8 @@
     (let [response (handler nil)]
       (t/is (nil? response)))
 
-    (let [response (handler {::http/auth-data {:type :token :token "foobar" :claims {:tid (:id token)}}})]
+    (let [response (handler {::http/auth-data {:type :token :token (:token token)
+                                               :claims (tokens/verify th/*system* {:token (:token token)})}})]
       (t/is (= #{} (:app.http.access-token/perms response)))
       (t/is (= (:id profile) (:app.http.access-token/profile-id response))))))
 
@@ -110,9 +117,14 @@
   (let [profile (th/create-profile* 1)
         token   (db/tx-run! th/*system* app.rpc.commands.access-token/create-access-token
                             (:id profile) "test" nil "mcp")
-        handler (#'app.http.access-token/wrap-authz identity th/*system*)
-        request {::http/auth-data {:type :token :token "foobar" :claims {:tid (:id token)}}}
+        handler (#'app.http.access-token/wrap-authz
+                 identity (assoc th/*system* :app.http.access-token/allow-mcp true))
+        request {::http/auth-data {:type :token :token (:token token)
+                                   :claims (tokens/verify th/*system* {:token (:token token)})}}
         response (handler request)]
+    (t/is (nil? (:app.http.access-token/profile-id
+                 ((#'app.http.access-token/wrap-authz identity th/*system*) request)))
+          "MCP tokens do not authenticate routes that have not opted in")
     ;; Must set ::actoken/id from claims :tid
     (t/is (= (:id token) (:app.http.access-token/id response)))
     ;; Must set ::actoken/type from database
@@ -167,6 +179,30 @@
       (let [response (handler (request mcp-auth {"x-shared-key" "mcp mcp-secret"}))]
         (t/is (nil? (:app.http.access-token/profile-id response)))))))
 
+(t/deftest access-token-authz-follows-flags
+  (let [profile  (th/create-profile* 1)
+        create   #(db/tx-run! th/*system* app.rpc.commands.access-token/create-access-token
+                              (:id profile) "test" nil %)
+        request  (fn [{:keys [token]}]
+                   {::http/auth-data {:type :token :token token
+                                      :claims (tokens/verify th/*system* {:token token})}})
+        auth     (fn [flags token]
+                   (with-redefs [cf/flags flags]
+                     (let [handler (#'app.http.access-token/wrap-authz
+                                    identity (assoc th/*system* :app.http.access-token/allow-mcp true))]
+                       (:app.http.access-token/profile-id (handler (request token))))))
+        personal (create nil)
+        mcp      (create "mcp")]
+    (t/testing "only mcp: MCP tokens authenticate, personal tokens do not"
+      (t/is (= (:id profile) (auth #{:mcp} mcp)))
+      (t/is (nil? (auth #{:mcp} personal))))
+    (t/testing "only access-tokens: both authenticate"
+      (t/is (= (:id profile) (auth #{:access-tokens} mcp)))
+      (t/is (= (:id profile) (auth #{:access-tokens} personal))))
+    (t/testing "neither flag: the middleware is not installed"
+      (with-redefs [cf/flags #{}]
+        (t/is (nil? ((:compile app.http.access-token/authz))))))))
+
 (defrecord MethodAwareDummyRequest [req-method headers]
   yreq/IRequest
   (method [_] req-method)
@@ -207,12 +243,20 @@
   (let [handler (#'app.http.middleware/wrap-cors
                  (fn [_] {::yres/status 200 ::yres/headers {}})
                  #{"https://trusted.example"})
-        resp    (handler (->MethodAwareDummyRequest :options {"origin" "https://trusted.example"}))
-        headers (::yres/headers resp)]
+        resp    (handler (->MethodAwareDummyRequest
+                          :options
+                          {"origin" "https://trusted.example"
+                           "access-control-request-headers"
+                           "x-frontend-version, x-client, x-penpot-origin, content-type, x-unrecognized"}))
+        headers (::yres/headers resp)
+        allowed (into #{} (map str/trim)
+                      (str/split (get headers "access-control-allow-headers" "") #","))]
 
     (t/is (= 204 (::yres/status resp)))
     (t/is (= "https://trusted.example" (get headers "access-control-allow-origin")))
-    (t/is (= "true" (get headers "access-control-allow-credentials")))))
+    (t/is (= "true" (get headers "access-control-allow-credentials")))
+    (t/is (= #{"x-frontend-version" "x-client" "x-penpot-origin" "content-type" "accept"}
+             allowed))))
 
 (t/deftest cors-middleware-preflight-non-allowlisted
   (let [handler (#'app.http.middleware/wrap-cors
@@ -561,7 +605,8 @@
   ;; handler in app.http/router-handler), this test asserts on
   ;; the ex-info thrown by wrap-parse-request directly.
   (let [handler (#'app.http.middleware/wrap-parse-request
-                 (fn [_] {::yres/status 200 ::yres/body :ok}))
+                 (fn [_] {::yres/status 200 ::yres/body :ok})
+                 (th/metrics-stub))
         ;; Body contains the bytes for: {"x": "\}"}  -- a string
         ;; value with a backslash followed by '}', which
         ;; clojure.data.json v0.5.x cannot handle.
@@ -578,13 +623,44 @@
     (t/is (= :malformed-json (-> ex ex-data :code)))
     (t/is (= "invalid JSON in request body" (-> ex ex-data :hint)))))
 
+(defn- malformed-requests-count
+  "Value of the malformed-body counter of a metrics instance."
+  [metrics]
+  (.getSampleValue ^CollectorRegistry (mtx/get-registry metrics)
+                   "penpot_http_malformed_requests_total"
+                   (make-array String 0)
+                   (make-array String 0)))
+
+(t/deftest parse-request-malformed-json-body
+  ;; The body shape seen in production: an object where the parser expects a
+  ;; key. clojure.data.json signals it with a bare java.lang.Exception, which
+  ;; the class-based classification did not recognize, so it surfaced as a 500
+  ;; :unexpected with the whole stack trace in the log. It is a client error:
+  ;; 400 :malformed-json, and it is counted.
+  (let [metrics (ig/init-key :app.metrics/metrics {:default main/default-metrics})
+        handler (#'app.http.middleware/wrap-parse-request
+                 (fn [_] {::yres/status 200 ::yres/body :ok})
+                 metrics)
+        request (th/make-dummy-request
+                 {:method  :post
+                  :headers {"content-type" "application/json"}
+                  :body-bytes (.getBytes "{\"events\":[{{\"a\":1}:\"b\"}]}" "UTF-8")})
+        ex      (try
+                  (handler request)
+                  (catch clojure.lang.ExceptionInfo e e))]
+    (t/is (instance? clojure.lang.ExceptionInfo ex))
+    (t/is (= :validation (-> ex ex-data :type)))
+    (t/is (= :malformed-json (-> ex ex-data :code)))
+    (t/is (= 1.0 (malformed-requests-count metrics)))))
+
 (t/deftest parse-request-request-too-big-exception
   ;; When RequestTooBigException is raised (e.g. the request body
   ;; exceeded the configured size limit), the middleware should
   ;; convert it to a 413 :request-body-too-large validation
   ;; error.
   (let [handler (#'app.http.middleware/wrap-parse-request
-                 (fn [_] (throw (RequestTooBigException. "too large"))))
+                 (fn [_] (throw (RequestTooBigException. "too large")))
+                 (th/metrics-stub))
         request (th/make-dummy-request
                  {:method  :post
                   :headers {"content-type" "application/json"}
@@ -602,7 +678,8 @@
   ;; was closed before the parser could read it), the middleware
   ;; should convert it to a 400 :malformed-json validation error.
   (let [handler (#'app.http.middleware/wrap-parse-request
-                 (fn [_] (throw (java.io.EOFException. "stream closed"))))
+                 (fn [_] (throw (java.io.EOFException. "stream closed")))
+                 (th/metrics-stub))
         request (th/make-dummy-request
                  {:method  :post
                   :headers {"content-type" "application/json"}
@@ -625,7 +702,8 @@
         wrapped (doto (RuntimeException. "wrapped")
                   (.initCause iae))
         handler (#'app.http.middleware/wrap-parse-request
-                 (fn [_] (throw wrapped)))
+                 (fn [_] (throw wrapped))
+                 (th/metrics-stub))
         request (th/make-dummy-request
                  {:method  :post
                   :headers {"content-type" "application/json"}
@@ -643,7 +721,8 @@
   ;; path and return a 500 with :type :server-error :code
   ;; :unexpected. This is the "true internal error" path.
   (let [handler  (#'app.http.middleware/wrap-parse-request
-                  (fn [_] (throw (RuntimeException. "boom"))))
+                  (fn [_] (throw (RuntimeException. "boom")))
+                  (th/metrics-stub))
         request  (th/make-dummy-request
                   {:method  :post
                    :headers {"content-type" "application/json"}
@@ -663,7 +742,8 @@
   ;; has a dedicated handle-exception method that returns 500
   ;; with :code :io-exception.
   (let [handler  (#'app.http.middleware/wrap-parse-request
-                  (fn [_] (throw (java.io.IOException. "network gone"))))
+                  (fn [_] (throw (java.io.IOException. "network gone")))
+                  (th/metrics-stub))
         request  (th/make-dummy-request
                   {:method  :post
                    :headers {"content-type" "application/json"}
@@ -715,3 +795,113 @@
     (t/is (= "safe user-facing hint" (:hint body)))
     (t/is (nil? (:state body)))
     (t/is (nil? (:path body)))))
+
+(t/deftest validation-error-body-with-raw-explain-is-json-serializable
+  ;; A :validation error whose ex-data carries the raw malli explain
+  ;; (storage invalid-storage-metadata) must produce a response body
+  ;; that survives JSON encoding. Before the fix the live schema
+  ;; object inside the explain broke the writer mid-stream and the
+  ;; client received a truncated body.
+  (let [cause    (try
+                   (stsch/encode-metadata {})
+                   (catch clojure.lang.ExceptionInfo cause cause))
+        response (http-errors/handle cause {})
+        body     (::yres/body response)]
+    (t/is (= 400 (::yres/status response)))
+    (t/is (= :validation (:type body)))
+    (t/is (= :invalid-storage-metadata (:code body)))
+    (t/is (nil? (:app.common.schema/explain body)))
+    (let [encoded (json/encode body :key-fn json/write-camel-key)
+          decoded (json/decode encoded :key-fn json/read-kebab-key)]
+      (t/is (str/includes? encoded "invalid-storage-metadata"))
+      (t/is (string? (:explain decoded))))))
+(t/deftest trusted-origin-middleware-binds-public-uri
+  (let [seen    (atom nil)
+        handler (mw/wrap-trusted-origin
+                 (fn [request]
+                   (reset! seen {:public-uri (cf/get :public-uri)
+                                 :stamp (:app.http/trusted-origin request)})
+                   {}))]
+    (with-redefs [cf/config (assoc cf/config
+                                   :public-uri "http://localhost:3449"
+                                   :trusted-origins #{"https://alt.example.com"
+                                                      "https://other.example.com"})]
+      (t/testing "trusted origin overrides the public base and stamps the request"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"origin" "https://alt.example.com"}}))
+        (t/is (= "https://alt.example.com" (str (:public-uri @seen))))
+        (t/is (= "https://alt.example.com" (:stamp @seen))))
+
+      (t/testing "origin is normalized before matching and use"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"origin" "  HTTPS://Alt.Example.com  "}}))
+        (t/is (= "https://alt.example.com" (str (:public-uri @seen))))
+        (t/is (= "https://alt.example.com" (:stamp @seen))))
+
+      (t/testing "untrusted origin is ignored"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"origin" "https://evil.example.com"}}))
+        (t/is (= "http://localhost:3449" (str (:public-uri @seen))))
+        (t/is (nil? (:stamp @seen))))
+
+      (t/testing "missing origin is ignored"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {}))
+        (t/is (= "http://localhost:3449" (str (:public-uri @seen))))
+        (t/is (nil? (:stamp @seen))))
+
+      (t/testing "trusted x-penpot-origin is used without an origin header"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"x-penpot-origin" "https://alt.example.com"}}))
+        (t/is (= "https://alt.example.com" (str (:public-uri @seen))))
+        (t/is (= "https://alt.example.com" (:stamp @seen))))
+
+      (t/testing "trusted x-penpot-origin wins over a different origin header"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"x-penpot-origin" "https://alt.example.com"
+                                                   "origin" "https://other.example.com"}}))
+        (t/is (= "https://alt.example.com" (str (:public-uri @seen)))))
+
+      (t/testing "an untrusted x-penpot-origin falls back to a trusted origin"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"x-penpot-origin" "https://evil.example.com"
+                                                   "origin" "https://other.example.com"}}))
+        (t/is (= "https://other.example.com" (str (:public-uri @seen)))))
+
+      (t/testing "a null custom header never matches"
+        (reset! seen nil)
+        (handler (th/make-dummy-request {:headers {"x-penpot-origin" "null"}}))
+        (t/is (= "http://localhost:3449" (str (:public-uri @seen))))
+        (t/is (nil? (:stamp @seen))))
+
+      (t/testing "the binding does not leak past the request"
+        (handler (th/make-dummy-request {:headers {"origin" "https://alt.example.com"}}))
+        (t/is (= "http://localhost:3449" (str (cf/get :public-uri))))))))
+
+(t/deftest trusted-origin-middleware-preserves-the-public-path
+  (let [handler (mw/wrap-trusted-origin
+                 (fn [request]
+                   [(:app.http/trusted-origin request)
+                    (cf/get-public-uri "assets/by-id/example")]))]
+    (doseq [path ["/penpot" "/penpot/"]]
+      (binding [cf/config (assoc cf/config
+                                 :public-uri (str "http://localhost:3449" path)
+                                 :trusted-origins #{"https://alt.example.com"})]
+        (t/is (= ["https://alt.example.com" "https://alt.example.com/penpot/assets/by-id/example"]
+                 (handler (th/make-dummy-request
+                           {:headers {"x-penpot-origin" "HTTPS://ALT.EXAMPLE.COM:443"}}))))
+        (t/is (= [nil "http://localhost:3449/penpot/assets/by-id/example"]
+                 (handler (th/make-dummy-request
+                           {:headers {"origin" "https://other.example.com"}}))))))))
+
+(t/deftest root-middleware-registers-trusted-origin-before-auth
+  ;; The feature only works if `mw/trusted-origin` is part of the root chain
+  ;; and ordered so it wraps auth and errors; guard against silent removal or
+  ;; reordering.
+  (let [names (mapv (comp :name first) (#'app.http/root-middleware {}))
+        pos   (fn [n] (first (keep-indexed (fn [i x] (when (= n x) i)) names)))]
+    (t/is (some? (pos ::mw/trusted-origin)))
+    (t/is (some? (pos ::mw/auth)))
+    (t/is (some? (pos ::mw/errors)))
+    (t/is (apply < (remove nil? [(pos ::mw/trusted-origin) (pos ::mw/auth)])))
+    (t/is (apply < (remove nil? [(pos ::mw/trusted-origin) (pos ::mw/errors)])))))

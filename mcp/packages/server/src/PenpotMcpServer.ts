@@ -1,6 +1,6 @@
-import { createMcpHandler, McpServer, type McpHttpHandler } from "@modelcontextprotocol/server";
-import { toNodeHandler } from "@modelcontextprotocol/node";
-import type { Server as HttpServer } from "node:http";
+import { createMcpHandler, isLegacyRequest, McpServer, type McpHttpHandler } from "@modelcontextprotocol/server";
+import { NodeStreamableHTTPServerTransport, toNodeHandler, toWebRequest } from "@modelcontextprotocol/node";
+import type { IncomingMessage, Server as HttpServer, ServerResponse } from "node:http";
 import type { Express } from "express";
 import { z } from "zod";
 import { AsyncLocalStorage } from "async_hooks";
@@ -8,6 +8,8 @@ import { ExecuteCodeTool } from "./tools/ExecuteCodeTool";
 import { PluginBridge } from "./PluginBridge";
 import { RedisBridge } from "./RedisBridge";
 import { ConfigurationLoader } from "./ConfigurationLoader";
+import { PenpotBackendClient } from "./PenpotBackendClient";
+import { SubmitFeedbackTool } from "./tools/SubmitFeedbackTool";
 import { createLogger } from "./logger";
 import { Tool } from "./Tool";
 import { HighLevelOverviewTool } from "./tools/HighLevelOverviewTool";
@@ -17,11 +19,13 @@ import { ExecutionJobTool } from "./tools/ExecutionJobTool";
 import { UndoTool } from "./tools/UndoTool";
 import { RequestStatusTool } from "./tools/RequestStatusTool";
 import { ImportImageTool } from "./tools/ImportImageTool";
-import { CljsReplTool } from "./tools/CljsReplTool";
-import { ImportPenpotFileTool } from "./tools/ImportPenpotFileTool";
-import { CljsCompilerOutputTool } from "./tools/CljsCompilerOutputTool";
-import { CljCheckParentheses } from "./tools/CljCheckParentheses";
-import { ReadTaigaIssueTool } from "./tools/ReadTaigaIssueTool";
+import { CljsReplTool } from "./tools/dev/CljsReplTool";
+import { ImportPenpotFileTool } from "./tools/dev/ImportPenpotFileTool";
+import { CljsCompilerOutputTool } from "./tools/dev/CljsCompilerOutputTool";
+import { CljCheckParentheses } from "./tools/dev/CljCheckParentheses";
+import { CljTestTool } from "./tools/dev/CljTestTool";
+import { CljEvalTool } from "./tools/dev/CljEvalTool";
+import { ReadTaigaIssueTool } from "./tools/dev/ReadTaigaIssueTool";
 import { NreplClient } from "./NreplClient";
 import { ReplServer } from "./ReplServer";
 import { ApiDocs } from "./ApiDocs";
@@ -29,6 +33,13 @@ import { ExecutorConfig } from "./executor/ExecutorConfig";
 import { ExecutorPool } from "./executor/ExecutorPool";
 import { ResultStore } from "./executor/ResultStore";
 import { ServerExecutionGuide } from "./ServerExecutionGuide";
+import { McpAuthentication } from "./McpAuthentication";
+import { RequestGuard } from "./RequestGuard";
+
+/**
+ * Time that in-flight requests get to deliver their replies during shutdown.
+ */
+const SHUTDOWN_REPLY_GRACE_MS = 2_000;
 
 /**
  * Session context for request-scoped data.
@@ -122,6 +133,25 @@ export class PenpotMcpServer {
     private app!: Express;
     private httpServer?: HttpServer;
     private readonly mcpHandler: McpHttpHandler;
+    private readonly authentication: McpAuthentication;
+
+    /**
+     * Check of the `Host` and `Origin` headers of HTTP and plugin WebSocket requests.
+     */
+    public readonly requestGuard: RequestGuard;
+
+    /**
+     * Whether stateless legacy requests receive a single JSON reply instead of an SSE stream
+     * (`PENPOT_MCP_JSON_RESPONSE=true`).
+     */
+    private readonly jsonResponse = process.env.PENPOT_MCP_JSON_RESPONSE === "true";
+    private readonly jsonLegacyTransports = new Set<NodeStreamableHTTPServerTransport>();
+
+    /**
+     * HTTP requests currently being handled, so that shutdown can let them deliver their replies.
+     */
+    private readonly inFlightRequests = new Set<Promise<void>>();
+
     public readonly pluginBridge: PluginBridge;
 
     /**
@@ -165,7 +195,16 @@ export class PenpotMcpServer {
      */
     private readonly tenant: string;
 
+    /**
+     * Maximum size of a JSON request body, read from the `PENPOT_MCP_MAX_BODY_SIZE` environment variable.
+     *
+     * Accepts any value supported by Express' `json` body parser (e.g. `"10mb"`). Defaults to `"10mb"`,
+     * since tool calls such as `execute_code` can carry large payloads.
+     */
+    private readonly maxBodySize: string;
+
     constructor(private isMultiUser: boolean = false) {
+        this.authentication = new McpAuthentication(process.env.PENPOT_MCP_AUTH_URI, isMultiUser);
         // read port configuration from environment variables
         this.host = process.env.PENPOT_MCP_SERVER_HOST ?? "localhost";
         this.port = parseInt(process.env.PENPOT_MCP_SERVER_PORT ?? "4401", 10);
@@ -173,12 +212,15 @@ export class PenpotMcpServer {
         this.replHost = process.env.PENPOT_MCP_REPL_HOST ?? "localhost";
         this.replPort = parseInt(process.env.PENPOT_MCP_REPL_PORT ?? "4403", 10);
         this.tenant = process.env.PENPOT_TENANT ?? "default";
+        this.maxBodySize = process.env.PENPOT_MCP_MAX_BODY_SIZE ?? "10mb";
         const toolTimeoutSecs = parseInt(process.env.PENPOT_MCP_TOOL_TIMEOUT_S ?? "120", 10);
 
         this.executorPool = ExecutorConfig.isEnabled(process.env)
             ? new ExecutorPool(new ExecutorConfig(process.env))
             : null;
         this.serverExecutionByDefault = ExecutorConfig.isDefault(process.env);
+
+        this.requestGuard = RequestGuard.fromEnvironment(process.env, this.isMultiUserMode());
 
         this.configLoader = new ConfigurationLoader(process.cwd());
         this.apiDocs = new ApiDocs();
@@ -193,7 +235,9 @@ export class PenpotMcpServer {
         this.connectionInstructions = this.configLoader.getBaseInstructions();
 
         this.tools = this.initTools();
-        this.mcpHandler = createMcpHandler(() => this.createMcpServer());
+        this.mcpHandler = createMcpHandler(() => this.createMcpServer(), {
+            responseMode: this.jsonResponse ? "json" : "auto",
+        });
 
         // Enable multi-instance task routing when running in multi-user mode with a
         // configured Redis URI. Without it, the server operates in single-instance mode,
@@ -206,7 +250,7 @@ export class PenpotMcpServer {
         this.pluginBridge = new PluginBridge(this, this.webSocketPort, toolTimeoutSecs, this.redisBridge);
 
         if (shouldStartReplServer(PenpotMcpServer.isReplEnabled(process.env), this.isMultiUserMode())) {
-            this.replServer = new ReplServer(this.pluginBridge, this.replPort, this.replHost);
+            this.replServer = new ReplServer(this.pluginBridge, this.requestGuard, this.replPort, this.replHost);
         } else {
             this.replServer = null;
         }
@@ -302,12 +346,18 @@ export class PenpotMcpServer {
         if (this.isFileSystemAccessEnabled()) {
             toolInstances.push(new ImportImageTool(this));
         }
+        const backendUri = process.env.PENPOT_MCP_BACKEND_URI?.trim();
+        if (backendUri) {
+            toolInstances.push(new SubmitFeedbackTool(this, new PenpotBackendClient(backendUri)));
+        }
         if (shouldRegisterDeveloperTools(this.isDevEnv(), this.isMultiUserMode())) {
             const nreplClient = new NreplClient();
             toolInstances.push(new CljsReplTool(this, nreplClient));
             toolInstances.push(new ImportPenpotFileTool(this, nreplClient));
             toolInstances.push(new CljsCompilerOutputTool(this, nreplClient));
             toolInstances.push(new CljCheckParentheses(this));
+            toolInstances.push(new CljTestTool(this));
+            toolInstances.push(new CljEvalTool(this));
             toolInstances.push(new ReadTaigaIssueTool(this));
         }
 
@@ -338,18 +388,60 @@ export class PenpotMcpServer {
         return server;
     }
 
+    /**
+     * Handles a stateless legacy request with a dedicated transport that replies with a single JSON body.
+     */
+    private async handleJsonLegacyRequest(
+        req: IncomingMessage & { body?: unknown },
+        res: ServerResponse
+    ): Promise<void> {
+        const transport = new NodeStreamableHTTPServerTransport({
+            sessionIdGenerator: undefined,
+            enableJsonResponse: true,
+        });
+        const server = this.createMcpServer();
+        this.jsonLegacyTransports.add(transport);
+        try {
+            await server.connect(transport);
+            await transport.handleRequest(req, res, req.body);
+        } finally {
+            this.jsonLegacyTransports.delete(transport);
+            await server.close();
+        }
+    }
+
     private setupHttpEndpoints(): void {
         const handleMcpRequest = toNodeHandler(this.mcpHandler);
         this.app.all("/mcp", async (req, res) => {
-            const userToken = req.query.userToken as string | undefined;
+            const authResult = this.authentication.authenticate(req, res);
+            if (authResult.isRejected) {
+                return;
+            }
+            const userToken = authResult.userToken;
             const serverExecution = this.selectServerExecution(req.query.executor as string | undefined);
             this.logger.info(
                 `Received MCP request: method=${req.body?.method ?? "<none>"}; userTokenFp=${PenpotMcpServer.tokenFingerprint(userToken)}; serverExecution=${serverExecution}`
             );
             const baseUrl = process.env.PENPOT_MCP_PUBLIC_URI ?? `${req.protocol}://${req.get("host")}`;
-            await this.sessionContext.run({ userToken, serverExecution, baseUrl }, () =>
-                handleMcpRequest(req, res, req.body)
-            );
+            const request = this.sessionContext.run({ userToken, serverExecution, baseUrl }, async () => {
+                // keep upstream's stateless legacy protocol, opting in only to JSON replies for POST;
+                // other methods fall through so the default handler rejects them
+                if (
+                    this.jsonResponse &&
+                    req.method === "POST" &&
+                    (await isLegacyRequest(await toWebRequest(req, req.body), req.body))
+                ) {
+                    await this.handleJsonLegacyRequest(req, res);
+                    return;
+                }
+                await handleMcpRequest(req, res, req.body);
+            });
+            this.inFlightRequests.add(request);
+            try {
+                await request;
+            } finally {
+                this.inFlightRequests.delete(request);
+            }
         });
 
         // large results of the server-side executor (03-runtime-contract §5), for their owner only
@@ -389,19 +481,28 @@ export class PenpotMcpServer {
     async start(): Promise<void> {
         const { default: express } = await import("express");
         this.app = express();
-        this.app.use(express.json());
+        this.app.use(this.requestGuard.httpMiddleware);
+        this.app.use(express.json({ limit: this.maxBodySize }));
 
         this.setupHttpEndpoints();
 
         return new Promise((resolve, reject) => {
             this.httpServer = this.app.listen(this.port, this.host, async () => {
                 this.logger.info(`Multi-user mode: ${this.isMultiUserMode()}`);
+                this.logger.info(`OAuth enabled: ${this.authentication.isOAuthEnabled}`);
                 this.logger.info(
                     `Multi-instance mode with Redis-backed transport: ${this.redisBridge ? "true" : "false"}`
                 );
                 this.logger.info(`Remote mode: ${this.isRemoteMode()}`);
                 this.logger.info(`DevEnv mode: ${this.isDevEnv()}`);
                 this.logger.info(`Server-side executor: ${this.executorPool ? "enabled" : "disabled"}`);
+                this.logger.info(`Allowed hosts and origins: ${this.requestGuard.describe()}`);
+                if (this.requestGuard.allowsAny() && !this.isMultiUserMode()) {
+                    this.logger.warn(
+                        "Host and Origin check is off and no user token is required: " +
+                            "any web page opened in a browser that reaches this server can drive it"
+                    );
+                }
                 this.logger.info(`Modern Streamable HTTP endpoint: http://${this.host}:${this.port}/mcp`);
                 this.logger.info(`WebSocket server URL: ws://${this.host}:${this.webSocketPort}`);
 
@@ -436,15 +537,34 @@ export class PenpotMcpServer {
             : Promise.resolve();
         // first, so the executions in progress answer their requests while the connections are still open
         await this.executorPool?.close();
-        // let those answers go out (the server stopped accepting connections; open ones end on their own)
-        await Promise.race([httpClosed.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2000))]);
+        // reject pending plugin tasks too, so that their requests can still report the unknown outcome
+        await this.pluginBridge.close();
+        // let those answers go out (the server stopped accepting connections)
+        await this.awaitInFlightRequests(SHUTDOWN_REPLY_GRACE_MS);
+        // open SSE streams and requests exceeding the grace period would otherwise keep the server alive
+        this.httpServer?.closeAllConnections();
+        await Promise.all([...this.jsonLegacyTransports].map((transport) => transport.close()));
         await this.mcpHandler.close();
         await httpClosed;
-        await this.pluginBridge.close();
         await this.redisBridge?.close();
         if (this.replServer) {
             await this.replServer.stop();
         }
         this.logger.info("Penpot MCP Server stopped");
+    }
+
+    /**
+     * Waits until all in-flight HTTP requests have been handled or the given time has elapsed.
+     */
+    private async awaitInFlightRequests(timeoutMs: number): Promise<void> {
+        if (this.inFlightRequests.size === 0) {
+            return;
+        }
+        let timer: NodeJS.Timeout | undefined;
+        const timeout = new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, timeoutMs);
+        });
+        await Promise.race([Promise.allSettled([...this.inFlightRequests]), timeout]);
+        clearTimeout(timer);
     }
 }

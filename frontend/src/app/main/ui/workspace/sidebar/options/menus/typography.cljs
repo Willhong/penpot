@@ -26,10 +26,10 @@
    [app.main.ui.components.numeric-input :as deprecated-input]
    [app.main.ui.components.radio-buttons :refer [radio-button radio-buttons]]
    [app.main.ui.components.search-bar :refer [search-bar*]]
-   [app.main.ui.components.select :refer [select]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.buttons.button :refer [button*]]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.controls.select :refer [select*]]
    [app.main.ui.ds.foundations.assets.icon :refer [icon*] :as i]
    [app.main.ui.icons :as deprecated-icon]
    [app.util.dom :as dom]
@@ -291,21 +291,14 @@
 
 (mf/defc font-item*
   {::mf/wrap [mf/memo]}
-  [{:keys [font is-current on-click style]}]
-  (let [item-ref (mf/use-ref)
-        on-click (mf/use-fn (mf/deps font) #(on-click font))]
-
-    (mf/with-effect [is-current]
-      (when is-current
-        (let [element (mf/ref-val item-ref)]
-          (when-not (dom/is-in-viewport? element)
-            (dom/scroll-into-view! element)))))
-
+  [{:keys [font is-current is-focused on-click style]}]
+  (let [on-click (mf/use-fn (mf/deps font) #(on-click font))]
     [:div {:class (stl/css :font-wrapper)
            :style style
-           :ref item-ref
            :on-click on-click}
-     [:div {:class  (stl/css-case :font-item true :selected is-current)}
+     [:div {:class  (stl/css-case :font-item true
+                                  :selected is-current
+                                  :focused is-focused)}
       [:> font-item-preview* {:font font}]
       (when is-current
         [:> icon* {:icon-id i/tick
@@ -326,11 +319,20 @@
 
 (mf/defc font-selector*
   [{:keys [on-select on-close current-font show-recent full-size]}]
-  (let [selected     (mf/use-state current-font)
+  (let [;; The tick marks the font the text had when the selector opened.
+        ;; The focus (green border) marks the font Enter applies: arrows move
+        ;; it and preview the font, Esc and an outside click undo the preview
+        initial-font (mf/with-memo [] current-font)
+        focused*     (mf/use-state current-font)
+        focused      (deref focused*)
+        previewed?   (mf/use-ref false)
+        preview?     (mf/use-ref false)
+
         state*       (mf/use-state
                       #(do {:term "" :backends #{}}))
         state        (deref state*)
 
+        root         (mf/use-ref)
         flist        (mf/use-ref)
         input        (mf/use-ref)
 
@@ -353,52 +355,57 @@
                             (filter #(contains? installed-ids (:id %)))
                             (filter-fonts state)))
 
-        ;; When the active font is not in the filtered results, pre-select
-        ;; the first match visually so the user can confirm it with Enter —
-        ;; without live-applying it on every keystroke.
-        effective-selected
-        (if (and (seq fonts) (not (d/seek #(= (:id %) (:id @selected)) fonts)))
-          (first fonts)
-          @selected)
-
         full-size?   (boolean (and full-size show-recent))
 
-        select-next
-        (mf/use-fn
-         (mf/deps fonts)
-         (fn [event]
-           (dom/stop-propagation event)
-           (dom/prevent-default event)
-           (swap! selected get-next-font fonts)))
+        ;; `recent-fonts` is a vector, so check it with `seq`: an empty one
+        ;; is truthy and would show the heading over nothing
+        show-recent? (boolean (and show-recent (seq recent-fonts)))
 
-        select-prev
+        ;; Arrows only move the focus, from its latest value: a held key
+        ;; fires again before the listener sees the new state. The preview
+        ;; follows in an effect
+        focus-and-preview
         (mf/use-fn
          (mf/deps fonts)
-         (fn [event]
+         (fn [event get-font]
            (dom/stop-propagation event)
            (dom/prevent-default event)
-           (swap! selected get-prev-font fonts)))
+           (when (seq fonts)
+             (mf/set-ref-val! preview? true)
+             (swap! focused* get-font fonts))))
+
+        on-cancel
+        (mf/use-fn
+         (mf/deps initial-font on-select on-close)
+         (fn []
+           (when (mf/ref-val previewed?)
+             (on-select initial-font))
+           (on-close)))
 
         on-key-down
         (mf/use-fn
-         (mf/deps fonts on-select on-close)
+         (mf/deps focused focus-and-preview on-cancel on-select on-close)
          (fn [event]
            (cond
-             (kbd/up-arrow? event)   (select-prev event)
-             (kbd/down-arrow? event) (select-next event)
-             (kbd/esc? event)        (on-close)
-             (kbd/enter? event)
-             (let [first-result (when-not (d/seek #(= (:id %) (:id @selected)) fonts)
-                                  (first fonts))]
-               (if first-result
-                 (do (on-select first-result) (on-close))
-                 (on-close)))
+             (kbd/up-arrow? event)   (focus-and-preview event get-prev-font)
+             (kbd/down-arrow? event) (focus-and-preview event get-next-font)
+             (kbd/esc? event)        (on-cancel)
+             (kbd/enter? event)      (do (when (some? focused)
+                                           (on-select focused))
+                                         (on-close))
              :else                   (dom/focus! (mf/ref-val input)))))
 
         on-filter-change
         (mf/use-fn
-         (fn [event]
-           (swap! state* assoc :term event)))
+         (mf/deps state all-fonts)
+         (fn [term]
+           ;; Move the focus to the first result, without previewing it.
+           ;; `swap!` on a `use-state` returns nil, so build the new state here
+           (let [state (assoc state :term term)]
+             (reset! state* state)
+             (mf/set-ref-val! preview? false)
+             (when (seq term)
+               (reset! focused* (first (filter-fonts state all-fonts)))))))
 
         on-select-and-close
         (mf/use-fn
@@ -407,9 +414,28 @@
            (on-select font)
            (on-close)))]
 
-    (mf/with-effect [fonts on-key-down]
+    (mf/with-effect [on-key-down]
       (let [key (events/listen js/document "keydown" on-key-down)]
         #(events/unlistenByKey key)))
+
+    ;; Close on an outside click. Starts on the next tick to skip the
+    ;; opening click; detached targets (a just-selected row) are ignored
+    (mf/with-effect [on-cancel]
+      (let [listening? (volatile! false)
+            on-click   (fn [event]
+                         (let [target (dom/get-target event)
+                               node   (mf/ref-val root)]
+                           (when (and @listening?
+                                      (some? node)
+                                      (.-isConnected ^js target)
+                                      (not (dom/child? target node)))
+                             (on-cancel))))
+            task       (tm/schedule #(vreset! listening? true))
+            keys       [(events/listen js/document "click" on-click)
+                        (events/listen js/document "contextmenu" on-click)]]
+        (fn []
+          (tm/dispose! task)
+          (run! events/unlistenByKey keys))))
 
     ;; Materialize the preview sprite into the DOM only while the picker is open
     ;; (markup is prefetched on workspace load), removing it on close so its
@@ -427,15 +453,25 @@
             (when-some [n @node*]
               (fonts/detach-preview-sprite! n))))))
 
-    (mf/with-effect [@selected]
+    ;; Preview the focused font once the arrows stop for a moment. Applying
+    ;; every font of a held key floods the store and the text editor with
+    ;; updates, until React stops with "Maximum update depth exceeded"
+    (mf/with-effect [focused]
+      (when (mf/ref-val preview?)
+        (mf/set-ref-val! preview? false)
+        (let [task (tm/schedule 100 (fn []
+                                      (mf/set-ref-val! previewed? true)
+                                      (on-select focused)))]
+          #(tm/dispose! task))))
+
+    ;; The only scroll to the focused row: the list is virtualized, so the row
+    ;; may not be rendered yet
+    (mf/with-effect [focused fonts]
       (let [node  (mf/ref-val flist)
-            index (:index @selected)]
+            index (d/index-of-pred fonts #(= (:id %) (:id focused)))]
         ;; This is nil safe operation, do nothing if node or index are
         ;; invalid.
         (dom/scroll-to-row node index)))
-
-    (mf/with-effect [@selected]
-      (on-select @selected))
 
     (mf/with-effect []
       (st/emit! (dsc/push-shortcuts :typography {} :workspace))
@@ -451,7 +487,8 @@
             (dom/scroll-to-position node offset)))))
 
     [:div {:class [(stl/css-case :font-selector true
-                                 :fonts-on-modal (not full-size?))]}
+                                 :fonts-on-modal (not full-size?))]
+           :ref root}
      [:div {:class (stl/css-case :font-selector-dropdown true
                                  :font-selector-dropdown-full-size full-size?)}
       [:div {:class (stl/css :header)}
@@ -459,7 +496,7 @@
                         :value (:term state)
                         :auto-focus true
                         :placeholder (tr "workspace.options.search-font")}]
-       (when (and recent-fonts show-recent)
+       (when show-recent?
          [:section {:class (stl/css :show-recent)}
           [:p {:class (stl/css :header-title)} (tr "workspace.options.recent-fonts")]
           (for [[idx font] (d/enumerate recent-fonts)]
@@ -467,15 +504,21 @@
                             :font font
                             :style {}
                             :on-click on-select-and-close
-                            :is-current (= (:id font) (:id effective-selected))}])])]
+                            ;; Recent fonts are reached with the mouse or by
+                            ;; filtering, never with the arrow keys, so no focus
+                            :is-current (= (:id font) (:id initial-font))}])])]
 
       [:div {:class (stl/css-case :fonts-list true
-                                  :fonts-list-full-size full-size?)}
+                                  :fonts-list-full-size full-size?
+                                  :fonts-list-below-recent show-recent?)}
+       (when (empty? fonts)
+         [:p {:class (stl/css :fonts-list-empty)}
+          (tr "workspace.options.no-font-results")])
        [:> rvt/AutoSizer {}
         (fn [props]
           (let [width  (unchecked-get props "width")
                 height (unchecked-get props "height")
-                render #(row-renderer fonts effective-selected on-select-and-close %)]
+                render #(row-renderer fonts (:id initial-font) (:id focused) on-select-and-close %)]
             (mf/html
              [:> rvt/List #js {:height height
                                :ref flist
@@ -485,7 +528,7 @@
                                :rowRenderer render}])))]]]]))
 
 (defn row-renderer
-  [fonts selected on-select props]
+  [fonts current-id focused-id on-select props]
   (let [index (unchecked-get props "index")
         key   (unchecked-get props "key")
         style (unchecked-get props "style")
@@ -495,7 +538,8 @@
                      :font font
                      :style style
                      :on-click on-select
-                     :is-current (= (:id font) (:id selected))}])))
+                     :is-current (= (:id font) current-id)
+                     :is-focused (= (:id font) focused-id)}])))
 
 (mf/defc font-options*
   [{:keys [values on-change on-blur show-recent full-size-selector]}]
@@ -538,6 +582,20 @@
          (fn [new-font-size]
            (when-not (str/empty? new-font-size)
              (on-change {:font-size (str new-font-size)}))))
+
+        mixed-variant?
+        (or (= font-variant-id :multiple) (= font-variant-id "mixed"))
+
+        ;; When the selection mixes variants, a blank option shows "--" as
+        ;; the collapsed value while the variants of the resolved font are
+        ;; still listed below it.
+        variant-options
+        (mf/with-memo [font mixed-variant?]
+          (cond->> (mapv (fn [variant]
+                           {:id (:id variant) :label (:name variant)})
+                         (:variants font))
+            mixed-variant?
+            (into [{:id "" :label "--"}])))
 
         on-font-variant-change
         (mf/use-fn
@@ -627,30 +685,11 @@
 
       [:div {:class (stl/css :font-variant-options)
              :title (tr "inspect.attributes.typography.font-style")}
-       (let [basic-variant-options (->> (:variants font)
-                                        (map (fn [variant]
-                                               {:value (:id variant)
-                                                :key (pr-str variant)
-                                                :label (:name variant)})))
-             ;; When the selection mixes variants we prepend a "--" entry: it is
-             ;; shown as the collapsed value (nothing single is selected) while
-             ;; the real variants of the resolved font are still listed below it.
-             variant-options (if (or (= font-variant-id :multiple) (= font-variant-id "mixed"))
-                               (conj basic-variant-options
-                                     {:value ""
-                                      :key :multiple-variants
-                                      :label "--"})
-                               basic-variant-options)
-             font-variant-value (attr->string font-variant-id)
-             font-variant-value (if (= font-variant-value "mixed") "" font-variant-value)]
-
-         ;;  TODO Add disabled mode
-         [:& select
-          {:class (stl/css :font-variant-select)
-           :default-value font-variant-value
-           :options variant-options
-           :on-change on-font-variant-change
-           :on-blur on-blur}])]]]))
+       ;;  TODO Add disabled mode
+       (when (seq variant-options)
+         [:> select* {:default-selected (if mixed-variant? "" (attr->string font-variant-id))
+                      :options variant-options
+                      :on-change on-font-variant-change}])]]]))
 
 (mf/defc spacing-options*
   [{:keys [values on-change on-blur]}]
@@ -703,7 +742,7 @@
 (mf/defc text-transform-options*
   [{:keys [values on-change on-blur]}]
   (let [text-transform (or (:text-transform values) "none")
-        unset-value    (if (features/active-feature? @st/state "text-editor/v2") "none" "unset")
+        unset-value    (if (features/active-feature? @st/state "text-editor-wasm/v1") "none" "unset")
         handle-change
         (fn [type]
           (if (= text-transform type)

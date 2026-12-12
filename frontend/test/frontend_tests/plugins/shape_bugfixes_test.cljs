@@ -7,7 +7,10 @@
 (ns frontend-tests.plugins.shape-bugfixes-test
   (:require
    [app.common.data :as d]
+   [app.common.test-helpers.components :as cthc]
    [app.common.test-helpers.files :as cthf]
+   [app.common.test-helpers.ids-map :as thi]
+   [app.common.test-helpers.shapes :as cths]
    [app.common.types.component :as ctk]
    [app.common.uuid :as uuid]
    [app.main.data.workspace :as dw]
@@ -18,6 +21,8 @@
    [app.main.data.workspace.variants :as dwv]
    [app.main.store :as st]
    [app.plugins.api :as api]
+   [app.plugins.flex :as flex]
+   [app.plugins.grid :as grid]
    [app.plugins.public-utils :as public-utils]
    [app.plugins.register :as r]
    [app.plugins.shape :as shape]
@@ -25,7 +30,8 @@
    [cljs.test :as t :include-macros true]
    [frontend-tests.helpers.mock :as mock]
    [frontend-tests.helpers.state :as ths]
-   [frontend-tests.helpers.wasm :as thw]))
+   [frontend-tests.helpers.wasm :as thw]
+   [potok.v2.core :as ptk]))
 
 (def ^:private plugin-id "00000000-0000-0000-0000-000000000000")
 
@@ -100,7 +106,8 @@
         emitted  (atom nil)
         context  (api/create-context plugin-id)]
     (set! st/state (atom {:current-file-id file-id
-                          :current-page-id page-id}))
+                          :current-page-id page-id
+                          :permissions {:can-edit true}}))
     (with-redefs [dw/convert-selected-to-path
                   (mock/stub (fn [ids]
                                (reset! emitted ids)
@@ -240,7 +247,7 @@
     (with-redefs [u/not-valid (mock/stub (fn [pid prop msg] (swap! errors conj [pid prop msg])))
                   r/check-permission (constantly false)
                   st/emit!    mock/noop]
-      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id 0)]
+      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id nil 0)]
         (set! (.-trigger inter) "click")
         (t/is (= 1 (count @errors)))
         (t/is (= [plugin-id :trigger "Plugin doesn't have 'content:write' permission"]
@@ -255,7 +262,7 @@
     (with-redefs [u/not-valid (mock/stub (fn [pid prop msg] (swap! errors conj [pid prop msg])))
                   r/check-permission (constantly false)
                   st/emit!    mock/noop]
-      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id 0)]
+      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id nil 0)]
         (set! (.-delay inter) 100)
         (t/is (= 1 (count @errors)))
         (t/is (= [plugin-id :delay "Plugin doesn't have 'content:write' permission"]
@@ -271,7 +278,7 @@
                   u/not-valid (mock/stub (fn [pid prop msg] (swap! errors conj [pid prop msg])))
                   r/check-permission (constantly false)
                   st/emit!    mock/noop]
-      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id 0)]
+      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id nil 0)]
         (set! (.-action inter) #js {:type "open-url" :url "https://example.com"})
         (t/is (= 1 (count @errors)))
         (t/is (= [plugin-id :action "Plugin doesn't have 'content:write' permission"]
@@ -286,7 +293,7 @@
     (with-redefs [u/not-valid (mock/stub (fn [pid prop msg] (swap! errors conj [pid prop msg])))
                   r/check-permission (constantly false)
                   st/emit!    mock/noop]
-      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id 0)]
+      (let [inter (shape/interaction-proxy plugin-id file-id page-id shape-id nil 0)]
         (.remove inter)
         (t/is (= 1 (count @errors)))
         (t/is (= [plugin-id :remove "Plugin doesn't have 'content:write' permission"]
@@ -318,7 +325,7 @@
                   r/check-permission (constantly false)
                   st/emit!    mock/noop]
       (let [proxy (shape/shape-proxy plugin-id file-id page-id shape-id)
-            inter (shape/interaction-proxy plugin-id file-id page-id shape-id 0)]
+            inter (shape/interaction-proxy plugin-id file-id page-id shape-id nil 0)]
         (.removeInteraction proxy inter)
         (t/is (= 1 (count @errors)))
         (t/is (= [plugin-id :removeInteraction "Plugin doesn't have 'content:write' permission"]
@@ -451,3 +458,317 @@
       (let [{:keys [^js context]} (throwing-context)
             ^js rect (.createRectangle context)]
         (t/is (thrown? js/Error (.ungroup context rect)))))))
+
+;; ---------------------------------------------------------------------------
+;; Variant container append / insert
+;; ---------------------------------------------------------------------------
+
+(def ^:private variant-append-msg
+  "Only main instances can be added to a variant container")
+
+(defn- variant-append-objects
+  [child-attrs]
+  (let [container-id (uuid/next)
+        child-id     (uuid/next)]
+    {:container-id container-id
+     :child-id     child-id
+     :objects      {container-id {:id container-id
+                                  :type :frame
+                                  :is-variant-container true
+                                  :shapes []}
+                    child-id (merge {:id child-id
+                                     :type :rect
+                                     :parent-id uuid/zero}
+                                    child-attrs)}}))
+
+(defn- with-append-stubs
+  [objects f]
+  (let [errors  (atom [])
+        emitted (atom [])]
+    (with-redefs [u/locate-shape     (fn [_file _page id] (get objects id))
+                  ;; Multi-arity: CLJS callers hit IFn$_invoke$arity$2; `constantly`
+                  ;; only installs arity-variadic and breaks those calls.
+                  u/locate-objects   (fn
+                                       ([] objects)
+                                       ([_file _page] objects))
+                  u/page-active?     (constantly true)
+                  u/natural-child-ordering? (constantly false)
+                  r/check-permission (constantly true)
+                  u/not-valid        (mock/stub (fn [pid prop msg]
+                                                  (swap! errors conj [pid prop msg])))
+                  st/emit!           (fn [& args]
+                                       (swap! emitted conj args)
+                                       nil)]
+      (f errors emitted))))
+
+(t/deftest append-child-rejects-plain-shape-into-variant-container
+  (let [{:keys [container-id child-id objects]} (variant-append-objects {})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (let [container (shape/shape-proxy plugin-id (uuid/next) (uuid/next) container-id)
+              child     (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+          (.appendChild container child)
+          (t/is (= 1 (count @errors)))
+          (t/is (= variant-append-msg (last (first @errors))))
+          (t/is (empty? @emitted)))))))
+
+(t/deftest append-child-rejects-copy-into-variant-container
+  (let [{:keys [container-id child-id objects]}
+        (variant-append-objects {:type :frame
+                                 :component-id (uuid/next)
+                                 :component-root true})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (let [container (shape/shape-proxy plugin-id (uuid/next) (uuid/next) container-id)
+              child     (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+          (.appendChild container child)
+          (t/is (= 1 (count @errors)))
+          (t/is (= variant-append-msg (last (first @errors))))
+          (t/is (empty? @emitted)))))))
+
+(t/deftest append-child-allows-main-into-variant-container
+  (let [{:keys [container-id child-id objects]}
+        (variant-append-objects {:type :frame
+                                 :main-instance true
+                                 :component-id (uuid/next)
+                                 :component-root true})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (let [container (shape/shape-proxy plugin-id (uuid/next) (uuid/next) container-id)
+              child     (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+          (.appendChild container child)
+          (t/is (empty? @errors))
+          (t/is (pos? (count @emitted))))))))
+
+(t/deftest insert-child-rejects-plain-shape-into-variant-container
+  (let [{:keys [container-id child-id objects]} (variant-append-objects {})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (let [container (shape/shape-proxy plugin-id (uuid/next) (uuid/next) container-id)
+              child     (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+          (.insertChild container 0 child)
+          (t/is (= 1 (count @errors)))
+          (t/is (= [plugin-id :insertChild variant-append-msg] (first @errors)))
+          (t/is (empty? @emitted)))))))
+
+(t/deftest flex-append-child-rejects-plain-shape-into-variant-container
+  (let [{:keys [container-id child-id objects]} (variant-append-objects {})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (with-redefs [flex/shape-proxy? (constantly true)]
+          (let [layout (flex/flex-layout-proxy plugin-id (uuid/next) (uuid/next) container-id)
+                child  (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+            (.appendChild layout child)
+            (t/is (= 1 (count @errors)))
+            (t/is (= variant-append-msg (last (first @errors))))
+            (t/is (empty? @emitted))))))))
+
+(t/deftest grid-append-child-rejects-plain-shape-into-variant-container
+  (let [{:keys [container-id child-id objects]} (variant-append-objects {})]
+    (with-append-stubs
+      objects
+      (fn [errors emitted]
+        (with-redefs [grid/shape-proxy? (constantly true)]
+          (let [layout (grid/grid-layout-proxy plugin-id (uuid/next) (uuid/next) container-id)
+                child  (shape/shape-proxy plugin-id (uuid/next) (uuid/next) child-id)]
+            (.appendChild layout child 0 0)
+            (t/is (= 1 (count @errors)))
+            (t/is (= variant-append-msg (last (first @errors))))
+            (t/is (empty? @emitted))))))))
+
+(t/deftest remove-rejects-the-page-root
+  ;; `page.findShapes()` returns the page root, so a plugin that removes
+  ;; every shape it finds used to delete the root and leave the page
+  ;; without one (penpot/penpot#13416). Removing the root must be rejected
+  ;; while any other shape is still removed.
+  (let [file-id  (uuid/next)
+        page-id  (uuid/next)
+        shape-id (uuid/next)
+        errors   (atom [])
+        emitted  (atom [])]
+    (set! st/state (atom {:current-file-id file-id
+                          :current-page-id page-id
+                          :permissions {:can-edit true}}))
+    (with-redefs [u/not-valid (mock/stub (fn [pid prop msg]
+                                           (swap! errors conj [pid prop msg])))
+                  st/emit!    (mock/stub (fn [event]
+                                           (swap! emitted conj event)))]
+      (.remove (shape/shape-proxy plugin-id file-id page-id uuid/zero))
+      (t/is (= [[plugin-id :remove (str "Cannot remove the root shape of a page; "
+                                        "to clear a page, remove the children of "
+                                        "page.root")]]
+               @errors))
+      (t/is (empty? @emitted))
+
+      (.remove (shape/shape-proxy plugin-id file-id page-id shape-id))
+      (t/is (= 1 (count @errors)))
+      (t/is (= [:app.main.data.workspace.shapes/delete-shapes]
+               (map ptk/type @emitted))))))
+
+(t/deftest ungroup-rejects-the-page-root
+  ;; The root is a frame, so ungrouping it moved its children to its own
+  ;; parent and then deleted it, the same corruption as removing it
+  ;; (penpot/penpot#13416).
+  (let [file-id  (uuid/next)
+        page-id  (uuid/next)
+        board-id (uuid/next)
+        errors   (atom [])
+        emitted  (atom [])
+        context  (api/create-context plugin-id)]
+    (set! st/state (atom {:current-file-id file-id
+                          :current-page-id page-id
+                          :permissions {:can-edit true}}))
+    (with-redefs [u/not-valid      (mock/stub (fn [pid prop msg]
+                                                (swap! errors conj [pid prop msg])))
+                  st/emit!         (mock/stub (fn [event]
+                                                (swap! emitted conj event)))
+                  ;; this fork ungroups only groups, booleans and boards
+                  u/locate-objects (let [objects {board-id {:id board-id
+                                                            :type :frame
+                                                            :parent-id uuid/zero}}]
+                                     (fn
+                                       ([] objects)
+                                       ([_ _] objects)))]
+      (.ungroup context (shape/shape-proxy plugin-id file-id page-id uuid/zero))
+      (t/is (= [[plugin-id :ungroup "Cannot ungroup the root shape of a page"]]
+               @errors))
+      (t/is (empty? @emitted))
+
+      (.ungroup context (shape/shape-proxy plugin-id file-id page-id board-id))
+      (t/is (= 1 (count @errors)))
+      (t/is (= [:app.main.data.workspace.groups/ungroup-shapes]
+               (map ptk/type @emitted))))))
+
+;; ---------------------------------------------------------------------------
+;; resetOverrides
+;; ---------------------------------------------------------------------------
+
+(defn- reset-overrides-setup
+  "A consumer file with a copy (and a child inside it) of a component of a
+   library. `library-fn` receives the library and returns the entry stored in
+   `:files` for it."
+  [library-fn]
+  (let [library  (-> (cthf/sample-file :library-file :page-label :library-page)
+                     (cths/add-sample-shape :main :type :frame)
+                     (cths/add-sample-shape :main-child :parent-label :main)
+                     (cthc/make-component :comp :main))
+        file     (-> (cthf/sample-file :consumer-file :page-label :consumer-page)
+                     (cthc/instantiate-component :comp :copy
+                                                 :library library
+                                                 :children-labels [:copy-child]))
+        store    (ths/setup-store file {:libraries [(library-fn library file)]})]
+    (ptk/emit! store #(assoc-in % [:plugins :flags plugin-id :throw-validation-errors] true))
+    {:file file :store store}))
+
+(defn- reset-overrides-on
+  "Calls `resetOverrides` on the shape labelled `label`; returns the thrown
+   message (or nil) and the emitted events."
+  [{:keys [file store]} label]
+  (let [events (atom [])]
+    (mock/with-mocks*
+      {st/state           store
+       st/emit!           (mock/stub (fn [& emitted] (swap! events into emitted)))
+       r/check-permission (mock/stub (constantly true))}
+      (let [shape (shape/shape-proxy plugin-id (:id file) (:id (cthf/current-page file)) (thi/id label))
+            error (try (.resetOverrides shape) nil
+                       (catch js/Error cause (ex-message cause)))]
+        {:error error :events @events}))))
+
+(t/deftest ^:async reset-overrides-rejects-a-copy-of-a-library-without-data
+  (let [setup  (reset-overrides-setup (fn [library _] (select-keys library [:id :name])))
+        result (await (reset-overrides-on setup :copy))]
+    (t/is (re-find #"main component does not exist" (:error result)))
+    (t/is (empty? (:events result)))))
+
+(t/deftest ^:async reset-overrides-rejects-a-copy-of-a-deleted-component
+  (let [setup  (reset-overrides-setup
+                (fn [library file]
+                  (-> library
+                      (assoc :library-of (:id file))
+                      (assoc-in [:data :components (thi/id :comp) :deleted] true))))
+        result (await (reset-overrides-on setup :copy))]
+    (t/is (re-find #"main component does not exist" (:error result)))
+    (t/is (empty? (:events result)))))
+
+(t/deftest ^:async reset-overrides-resets-the-copy-of-an-existing-component
+  (let [setup  (reset-overrides-setup (fn [library file] (assoc library :library-of (:id file))))
+        result (await (reset-overrides-on setup :copy))
+        event  (first (:events result))]
+    (t/is (nil? (:error result)))
+    (t/is (= 1 (count (:events result))))
+    (t/is (= ::dwl/reset-component (ptk/type event)))
+    (t/is (= (thi/id :copy) (.-id event)))))
+
+(t/deftest ^:async reset-overrides-rejects-a-nested-shape
+  (let [setup  (reset-overrides-setup (fn [library file] (assoc library :library-of (:id file))))
+        result (await (reset-overrides-on setup :copy-child))]
+    (t/is (re-find #"not a component copy head" (:error result)))
+    (t/is (empty? (:events result)))))
+
+(t/deftest remove-rejects-the-page-root
+  ;; `page.findShapes()` returns the page root, so a plugin that removes
+  ;; every shape it finds used to delete the root and leave the page
+  ;; without one (penpot/penpot#13416). Removing the root must be rejected
+  ;; while any other shape is still removed.
+  (let [file-id  (uuid/next)
+        page-id  (uuid/next)
+        shape-id (uuid/next)
+        errors   (atom [])
+        emitted  (atom [])]
+    (set! st/state (atom {:current-file-id file-id
+                          :current-page-id page-id
+                          :permissions {:can-edit true}}))
+    (with-redefs [u/not-valid (mock/stub (fn [pid prop msg]
+                                           (swap! errors conj [pid prop msg])))
+                  st/emit!    (mock/stub (fn [event]
+                                           (swap! emitted conj event)))]
+      (.remove (shape/shape-proxy plugin-id file-id page-id uuid/zero))
+      (t/is (= [[plugin-id :remove (str "Cannot remove the root shape of a page; "
+                                        "to clear a page, remove the children of "
+                                        "page.root")]]
+               @errors))
+      (t/is (empty? @emitted))
+
+      (.remove (shape/shape-proxy plugin-id file-id page-id shape-id))
+      (t/is (= 1 (count @errors)))
+      (t/is (= [:app.main.data.workspace.shapes/delete-shapes]
+               (map ptk/type @emitted))))))
+
+(t/deftest ungroup-rejects-the-page-root
+  ;; The root is a frame, so ungrouping it moved its children to its own
+  ;; parent and then deleted it, the same corruption as removing it
+  ;; (penpot/penpot#13416).
+  (let [file-id  (uuid/next)
+        page-id  (uuid/next)
+        board-id (uuid/next)
+        errors   (atom [])
+        emitted  (atom [])
+        context  (api/create-context plugin-id)]
+    (set! st/state (atom {:current-file-id file-id
+                          :current-page-id page-id
+                          :permissions {:can-edit true}}))
+    (with-redefs [u/not-valid      (mock/stub (fn [pid prop msg]
+                                                (swap! errors conj [pid prop msg])))
+                  st/emit!         (mock/stub (fn [event]
+                                                (swap! emitted conj event)))
+                  ;; this fork ungroups only groups, booleans and boards
+                  u/locate-objects (let [objects {board-id {:id board-id
+                                                            :type :frame
+                                                            :parent-id uuid/zero}}]
+                                     (fn
+                                       ([] objects)
+                                       ([_ _] objects)))]
+      (.ungroup context (shape/shape-proxy plugin-id file-id page-id uuid/zero))
+      (t/is (= [[plugin-id :ungroup "Cannot ungroup the root shape of a page"]]
+               @errors))
+      (t/is (empty? @emitted))
+
+      (.ungroup context (shape/shape-proxy plugin-id file-id page-id board-id))
+      (t/is (= 1 (count @errors)))
+      (t/is (= [:app.main.data.workspace.groups/ungroup-shapes]
+               (map ptk/type @emitted))))))

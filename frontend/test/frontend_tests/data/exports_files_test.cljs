@@ -5,18 +5,23 @@
 ;; Copyright (c) KALEIDOS SUBSIDIARY SL
 
 (ns frontend-tests.data.exports-files-test
-  "Exporting files as jobs: one file, one job and one answer, with the
-  progress of the job reported while it runs."
+  "Exporting files as jobs (one file, one job and one answer, with the progress
+  of the job reported while it runs), and opening the `.penpot` download dialog
+  (the pending changes are sent first, and the dialog is told when some are
+  still not saved)."
   (:require
    [app.common.uuid :as uuid]
    [app.main.data.exports.files :as fexp]
+   [app.main.data.modal :as modal]
+   [app.main.data.persistence :as dps]
    [app.main.repo :as rp]
    [app.main.store :as st]
    [app.util.websocket :as ws]
    [beicon.v2.core :as rx]
    [cljs.test :as t :include-macros true]
    [frontend-tests.helpers.async :as hva]
-   [frontend-tests.helpers.mock :as mock]))
+   [frontend-tests.helpers.mock :as mock]
+   [potok.v2.core :as ptk]))
 
 (defn- file
   [name]
@@ -71,6 +76,17 @@
                (or (:uri result) (:error result))))
         results))
 
+(t/deftest ^:async stopped-export-does-not-create-a-job
+  (let [commands (atom [])]
+    (await
+     (mock/with-mocks*
+       {rp/cmd! (mock/stub (fn [command _] (swap! commands conj command) (rx/empty)))}
+       (await (hva/observe (fexp/export-files :files [(file "Stopped")]
+                                              :type :detach-libraries
+                                              :can-start (constantly false))
+                           {:on-next (constantly nil)}))
+       (t/is (empty? @commands))))))
+
 (t/deftest ^:async a-file-is-exported-as-its-own-job
   (let [ws-stream (rx/subject)
         calls     (atom [])
@@ -120,7 +136,8 @@
 
            (t/is (= {:file-id  (:id target)
                      :uri      "http://assets/export"
-                     :filename "My file"}
+                     :filename "My file"
+                     :size     120}
                     (last @seen)))))))))
 
 (t/deftest ^:async a-failure-fails-only-its-own-file
@@ -160,7 +177,8 @@
          (t/testing "the failure does not touch the file that worked"
            (t/is (= {:file-id  (:id one)
                      :uri      "http://assets/first"
-                     :filename "First"}
+                     :filename "First"
+                     :size     nil}
                     (first (filter #(and (= (:id one) (:file-id %))
                                          (:uri %))
                                    @seen)))))
@@ -284,3 +302,79 @@
            (await done)
            (t/is (= {:file-id (:id target) :cancelled true} (last @seen)))
            (t/is (not-any? :uri @seen))))))))
+
+(t/deftest ^:async creation-failure-is-distinguished-from-a-job-failure
+  (let [target (file "Lost response")
+        create (rx/subject)
+        seen   (atom [])
+        phases (atom [])]
+    (await
+     (mock/with-mocks*
+       {st/state (atom {})
+        rp/cmd! (mock/stub (fn [_ _] (->> create (rx/observe-on :async))))}
+       (let [done (hva/observe (fexp/export-files :files [target]
+                                                  :type :detach-libraries
+                                                  :on-create-start #(swap! phases conj [:start %])
+                                                  :on-create-error (fn [file-id _] (swap! phases conj [:error file-id])))
+                               {:on-next #(swap! seen conj %)})]
+         (t/is (= [[:start (:id target)]] @phases))
+         (rx/error! create (ex-info "Response lost" {}))
+         (await done)
+         (t/is (= [[:start (:id target)] [:error (:id target)]] @phases))
+         (t/is (:error (last @seen))))))))
+
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+;; DOWNLOAD DIALOG
+;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;
+
+(defn- file-param
+  [file-id]
+  {:id file-id :name "File" :project-id (uuid/next) :is-shared false})
+
+(defn- with-queued-change
+  "Adds to `state` a save queue that still holds a change of `file-id`."
+  [state file-id]
+  (let [commit-id (uuid/next)]
+    (assoc state :persistence {:queue (conj #queue [] commit-id)
+                               :index {commit-id {:id commit-id :file-id file-id}}})))
+
+(defn- ^:async dialog-props
+  "Opens the download dialog for `file-id` from `state` and returns the
+  props the dialog is shown with, plus the file ids the save wait got."
+  [state file-id]
+  (let [store  (ptk/store {:state state :on-error #(t/is false (str %))})
+        waited (atom nil)]
+    (await
+     (mock/with-mocks*
+       {rp/cmd!                          (mock/stub (fn [_ _] (rx/of false)))
+        dps/force-persist-files-and-wait (mock/stub (fn [file-ids _]
+                                                      (reset! waited file-ids)
+                                                      (rx/empty)))}
+       (ptk/emit! store (fexp/open-export-dialog [(file-param file-id)]))
+       (await (hva/wait-for #(some? (get-in @store [::modal/modal :props]))
+                            "the dialog opens"))))
+    (assoc (get-in @store [::modal/modal :props]) ::waited @waited)))
+
+;; Scenario: the user downloads a file whose changes are all saved. Proves:
+;; the pending changes of that file are sent first, and the dialog shows no
+;; warning.
+(t/deftest ^:async download-of-a-saved-file-has-no-warning
+  (let [file-id (uuid/next)
+        props   (await (dialog-props {} file-id))]
+    (t/is (= #{file-id} (::waited props)) "the save wait covers the downloaded file")
+    (t/is (false? (:unsaved props)))))
+
+;; Scenario: the file still has a change the server does not have after the
+;; wait. Proves: the dialog is told, so it can warn that the download will
+;; not include it.
+(t/deftest ^:async download-of-a-file-with-unsaved-changes-warns
+  (let [file-id (uuid/next)
+        props   (await (dialog-props (with-queued-change {} file-id) file-id))]
+    (t/is (true? (:unsaved props)))))
+
+;; Scenario: another file has unsaved changes. Proves: only the downloaded
+;; file's changes count.
+(t/deftest ^:async unsaved-changes-of-another-file-do-not-warn
+  (let [file-id (uuid/next)
+        props   (await (dialog-props (with-queued-change {} (uuid/next)) file-id))]
+    (t/is (false? (:unsaved props)))))

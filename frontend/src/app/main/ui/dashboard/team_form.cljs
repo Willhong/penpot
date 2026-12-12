@@ -18,7 +18,8 @@
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.components.forms :as fm]
-   [app.main.ui.icons :as deprecated-icon]
+   [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
+   [app.main.ui.ds.foundations.assets.icon :as i]
    [app.util.dom :as dom]
    [app.util.i18n :as i18n :refer [tr]]
    [app.util.keyboard :as kbd]
@@ -44,19 +45,20 @@
               (modal/hide))))
 
 (defn- on-error
-  [form response]
+  [form organization-name response]
   (let [id   (get-in @form [:clean-data :id])
         code (-> response ex-data :code)]
     (if (= code :not-allowed)
-      (rx/of (modal/show :no-permission-modal {:type :create-team}))
+      (rx/of (modal/show :no-permission-modal {:type :create-team
+                                               :organization-name organization-name}))
       (if id
         (rx/of (ntf/error "Error on updating team."))
         (rx/of (ntf/error "Error on creating team."))))))
 
 (defn- on-create-submit
-  [form]
+  [form organization-name]
   (let [mdata  {:on-success (partial on-create-success form)
-                :on-error   (partial on-error form)}
+                :on-error   (partial on-error form organization-name)}
         data   (:clean-data @form)
         params (cond-> {:name (:name data)}
                  (:organization-id data) (assoc :organization-id (:organization-id data)))]
@@ -66,23 +68,23 @@
 (defn- on-update-submit
   [form]
   (let [mdata  {:on-success (partial on-update-success form)
-                :on-error   (partial on-error form)}
+                :on-error   (partial on-error form nil)}
         data   (:clean-data @form)
         team   (select-keys data [:id :name])]
     (st/emit! (dtm/update-team (with-meta team mdata))
               (modal/hide))))
 
 (defn- on-submit
-  [form _]
+  [form organization-name _]
   (let [data (:clean-data @form)]
     (if (:id data)
       (on-update-submit form)
-      (on-create-submit form))))
+      (on-create-submit form organization-name))))
 
 (mf/defc team-form-modal
   {::mf/register modal/components
    ::mf/register-as :team-form}
-  [{:keys [team organization-id] :as props}]
+  [{:keys [team organization-id organization-name]}]
   (let [initial (mf/use-memo
                  (mf/deps team organization-id)
                  (fn []
@@ -95,15 +97,16 @@
         form    (fm/use-form :schema schema:team-form
                              :initial initial)
         on-submit* (mf/use-fn
-                    (partial on-submit form))
+                    (mf/deps form organization-name)
+                    (partial on-submit form organization-name))
         handle-keydown
         (mf/use-fn
-         (mf/deps form)
+         (mf/deps form organization-name)
          (fn [e]
            (when (kbd/enter? e)
              (dom/prevent-default e)
              (dom/stop-propagation e)
-             (on-submit form e))))]
+             (on-submit form organization-name e))))]
 
     [:div {:class (stl/css :modal-overlay)}
      [:div {:class (stl/css :modal-container)}
@@ -116,10 +119,15 @@
           [:h2 {:class (stl/css :modal-title)}
            (tr "labels.rename-team")]
           [:h2 {:class (stl/css :modal-title)}
-           (tr "labels.create-team")])
+           (if organization-name
+             (tr "dashboard.create-team-in-organization" organization-name)
+             (tr "labels.create-team"))])
 
-        [:button {:class (stl/css :modal-close-btn)
-                  :on-click modal/hide!} deprecated-icon/close]]
+        [:> icon-button* {:variant "ghost"
+                          :tooltip-class (stl/css :modal-close-btn)
+                          :aria-label (tr "labels.close")
+                          :icon i/close
+                          :on-click modal/hide!}]]
 
        [:div {:class (stl/css :modal-content)}
         [:& fm/input {:type "text"
@@ -144,9 +152,12 @@
   "Generic modal for displaying permission-related messages based on error type"
   {::mf/register modal/components
    ::mf/register-as :no-permission-modal}
-  [{:keys [type]}]
-  (let [team             (mf/deref refs/team)
-        organization-name (dm/get-in team [:organization :name])
+  [{:keys [type organization-name]}]
+  (let [team              (mf/deref refs/team)
+        ;; The organization the action targets, which is not always the
+        ;; one of the open team (creating a team in another organization)
+        organization-name (or organization-name
+                              (dm/get-in team [:organization :name]))
         [title message] (case type
                           :create-team [(tr "labels.create-team")
                                         (tr "dashboard.no-permission-create-team.message" organization-name)]
@@ -162,7 +173,10 @@
      [:div {:class (stl/css :modal-container)}
       [:div {:class (stl/css :modal-header)}
        [:h2 {:class (stl/css :modal-title)} title]
-       [:button {:class (stl/css :modal-close-btn)
-                 :on-click modal/hide!} deprecated-icon/close]]
+       [:> icon-button* {:variant "ghost"
+                         :tooltip-class (stl/css :modal-close-btn)
+                         :aria-label (tr "labels.close")
+                         :icon i/close
+                         :on-click modal/hide!}]]
       [:div {:class (stl/css :modal-content)}
        [:div message]]]]))

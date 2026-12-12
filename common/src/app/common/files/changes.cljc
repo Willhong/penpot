@@ -61,6 +61,11 @@
      [:val ::sm/any]
      [:ignore-touched {:optional true} :boolean]
      [:ignore-geometry {:optional true} :boolean]]]
+   [:set-token-values
+    [:map {:title "SetTokenValuesOperation"}
+     [:type [:= :set-token-values]]
+     ;; Token attribute to value, nil to mark it stale
+     [:values [:map-of :keyword ::sm/any]]]]
    [:set-touched
     [:map {:title "SetTouchedOperation"}
      [:type [:= :set-touched]]
@@ -407,6 +412,12 @@
      [:theme-ids [:set ::sm/uuid]]
      [:set-ids [:set ::sm/uuid]]]]
 
+   [:set-own-tokens-status
+    [:map {:title "SetOwnTokensStatus"}
+     [:type [:= :set-own-tokens-status]]
+     [:theme-ids [:maybe [:set ::sm/uuid]]]
+     [:set-ids [:maybe [:set ::sm/uuid]]]]]
+
    [:rename-token-set-group
     [:map {:title "RenameTokenSetGroup"}
      [:type [:= :rename-token-set-group]]
@@ -518,6 +529,59 @@
      (let [result (reduce #(or (process-change %1 %2) %1) data items)]
        (reduce process-touched-change result @*touched-changes*)))))
 
+(defn- get-frame-descendant-ids
+  "Ids below `id` whose `:frame-id` a move rewrites; the walk stops at
+  boards, as `update-frame-id` in `:mov-objects` does."
+  [objects id]
+  (let [shape (get objects id)]
+    (when-not (cfh/frame-shape? shape)
+      (mapcat #(cons % (get-frame-descendant-ids objects %))
+              (get shape :shapes)))))
+
+(defn- get-change-candidate-ids
+  [old-objects new-objects change]
+  (case (:type change)
+    :add-obj
+    (let [parent-id (or (:parent-id change) (:frame-id change))]
+      [(:id change)
+       (if (contains? new-objects parent-id) parent-id uuid/zero)])
+
+    (:mod-obj :fix-obj)
+    [(:id change)]
+
+    :del-obj
+    (let [id     (:id change)
+          target (get old-objects id)]
+      (when (some? target)
+        (into [id (or (:parent-id target) (:frame-id target))]
+              (cfh/get-children-ids old-objects id))))
+
+    :mov-objects
+    (let [shapes (:shapes change)]
+      (-> [(:parent-id change)]
+          (into shapes)
+          (into (keep #(dm/get-in old-objects [% :parent-id])) shapes)
+          (into (mapcat #(get-frame-descendant-ids new-objects %)) shapes)))
+
+    :reg-objects
+    (let [shapes (:shapes change)]
+      (into (vec shapes) (mapcat #(cfh/get-parent-ids new-objects %)) shapes))
+
+    :reorder-children
+    [(:parent-id change)]
+
+    nil))
+
+(defn get-candidate-object-ids
+  "Ids on `page-id` that `changes` may have added, edited or removed;
+  it may hold unchanged ids but never misses a changed one."
+  [old-objects new-objects page-id changes]
+  (into #{}
+        (comp (filter #(= page-id (:page-id %)))
+              (mapcat #(get-change-candidate-ids old-objects new-objects %))
+              (remove nil?))
+        changes))
+
 ;; --- Comment Threads
 
 (defmethod process-change :set-comment-thread-position
@@ -602,12 +666,37 @@
 
     (update state :media-refs into xform media-refs)))
 
+(def ^:private token-values-kept-attrs
+  "Shape attributes whose writes keep the `:token-values` of the shape."
+  #{:name :applied-tokens :token-values :touched :remote-synced :position-data
+    :selrect :points :transform :transform-inverse})
+
+(defn- mark-token-values-stale
+  "Mark stale every token of `shape` that keeps `:token-values`: the
+  editors that keep them recompute the shape."
+  [shape]
+  (cond-> shape
+    (contains? shape :token-values)
+    (assoc :token-values {})))
+
+(defn- writes-token-attrs?
+  "True when `operations` write a shape attribute that may not match the
+  `:token-values` of the shape."
+  [operations]
+  (some (fn [{:keys [type attr value]}]
+          (case type
+            :set    (not (contains? token-values-kept-attrs attr))
+            :assign (some #(not (contains? token-values-kept-attrs %)) (keys value))
+            false))
+        operations))
+
 (defmethod process-change :add-obj
   [data {:keys [id obj page-id component-id frame-id parent-id index ignore-touched]}]
   ;; NOTE: we only perform hard validation on backend
   #?(:clj (validate-shape obj page-id))
 
-  (let [update-container #(ctst/add-shape id obj % frame-id parent-id index ignore-touched)]
+  (let [obj              (mark-token-values-stale obj)
+        update-container #(ctst/add-shape id obj % frame-id parent-id index ignore-touched)]
 
     (when *state*
       (swap! *state* collect-shape-media-refs obj page-id))
@@ -619,7 +708,9 @@
 (defn- process-operations
   [objects {:keys [page-id id operations] :as change}]
   (if-let [shape (get objects id)]
-    (let [shape    (reduce process-operation shape operations)
+    (let [shape    (cond-> (reduce process-operation shape operations)
+                     (writes-token-attrs? operations)
+                     (mark-token-values-stale))
           touched? (-> shape meta ::ctn/touched)]
       ;; NOTE: processing operation functions can assign
       ;; the ::ctn/touched metadata on shapes, in this case we
@@ -647,6 +738,7 @@
   [objects {:keys [parent-id shapes allow-altering-copies] :as change}]
   (if-let [old-shapes (dm/get-in objects [parent-id :shapes])]
     ;; Component sync owns copy child ordering.
+    ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
     (if (and (not allow-altering-copies)
              (ctk/in-component-copy? (get objects parent-id)))
       objects
@@ -730,6 +822,7 @@
                              (empty? children)
                              group
 
+                             ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
                              (= :bool (:type group))
                              (path/update-bool-shape group objects)
 
@@ -758,6 +851,7 @@
           ;; Avoid placing a shape as a direct or indirect child of itself, or
           ;; inside its main component if it's in a copy, or inside a copy, or
           ;; from a copy
+          ;; The worker replays this on trimmed shapes: see `app.worker.trim`.
           (is-valid-move? [objects shape-id]
             (let [invalid-targets (calculate-invalid-targets objects shape-id)
                   shape (get objects shape-id)]
@@ -807,7 +901,11 @@
                                         (d/vec-without-nils)))))))
 
           (update-parent-id [objects id]
-            (d/update-when objects id assoc :parent-id parent-id))
+            (d/update-when objects id
+                           (fn [shape]
+                             (cond-> (assoc shape :parent-id parent-id)
+                               (not= (:parent-id shape) parent-id)
+                               (mark-token-values-stale)))))
 
           ;; Updates the frame-id references that might be outdated
           (update-frame-id [frame-id objects id]
@@ -868,6 +966,13 @@
   (when (and id name page)
     (ex/raise :type :conflict
               :hint "id+name or page should be provided, never both"))
+
+  ;; NOTE: we only perform hard validation on backend. The page arrives
+  ;; whole (duplicate page, undo of a page deletion), as the client holds
+  ;; it, so each of its shapes is validated as `:add-obj` validates one.
+  #?(:clj (doseq [shape (vals (:objects page))]
+            (validate-shape shape (:id page))))
+
   (let [page (if (and (string? name) (uuid? id))
                (ctp/make-empty-page {:id id :name name})
                page)]
@@ -1067,6 +1172,13 @@
   (-> (cfo/ensure-tokens-lib data)
       (cfo/update-tokens-status ctos/set-tokens-status theme-ids set-ids)))
 
+(defmethod process-change :set-own-tokens-status
+  [data {:keys [theme-ids set-ids]}]
+  (cfo/set-own-tokens-status data
+                             (when (or (some? theme-ids) (some? set-ids))
+                               (ctos/make-tokens-status :active-theme-ids theme-ids
+                                                        :active-set-ids set-ids))))
+
 (defmethod process-change :rename-token-set-group
   [data {:keys [set-group-path set-group-fname]}]
   (-> (cfo/ensure-tokens-lib data)
@@ -1119,6 +1231,17 @@
                       (:val op)
                       :ignore-touched (:ignore-touched op)
                       :ignore-geometry (:ignore-geometry op)))
+
+(defmethod process-operation :set-token-values
+  [shape {:keys [values]}]
+  (update shape :token-values
+          (fn [token-values]
+            (reduce-kv (fn [token-values attr value]
+                         (if (nil? value)
+                           (dissoc token-values attr)
+                           (assoc token-values attr value)))
+                       (or token-values {})
+                       values))))
 
 (defmethod process-operation :set-touched
   [shape op]

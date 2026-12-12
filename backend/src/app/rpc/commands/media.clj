@@ -26,6 +26,7 @@
    [app.storage :as sto]
    [app.storage.tmp :as tmp]
    [app.util.services :as sv]
+   [datoteka.fs :as fs]
    [datoteka.io :as io])
   (:import
    java.io.OutputStream))
@@ -40,6 +41,9 @@
 
 (declare create-file-media-object)
 
+;; TEMPORARILY DISABLED (2026-10-19): the media-storage-bytes-per-team
+;; quote check that used this lookup is disabled below. Kept active
+;; because the audit props of the upload still report the team id.
 (def ^:private sql:get-team-id-for-file
   "SELECT p.team_id
      FROM file AS f
@@ -57,38 +61,45 @@
   {::doc/added "1.17"
    ::doc/changes [["2.19" "The optional :id param is rejected with a params-validation error; the server always generates the identifier"]]
    ::sm/params schema:upload-file-media-object
+   ::rpc/multipart-only-params [:content]
    ::climit/id [[:process-image/by-profile ::rpc/profile-id]
                 [:process-image/global]]}
   [{:keys [::db/pool] :as cfg} {:keys [::rpc/profile-id file-id content] :as params}]
   (files/check-edition-permissions! pool profile-id file-id)
-  (media.v/validate-media-type! content)
-  (media.v/validate-media-size! content)
+  (media.v/check-upload-path content)
+  (media.v/check-media-type content)
+  (media.v/check-media-size content)
 
   (let [team-id (:team-id (db/exec-one! pool [sql:get-team-id-for-file file-id]))]
-    (quotes/check! cfg {::quotes/id        ::quotes/media-storage-bytes-per-team
-                        ::quotes/profile-id profile-id
-                        ::quotes/team-id    team-id
-                        ::quotes/incr       (:size content)}))
+    ;; TEMPORARILY DISABLED (2026-10-19): media-storage-bytes-per-team
+    ;; quote performs a full SUM over storage_object per upload (3-12s in
+    ;; prod on a 3.5TB DB, ~34 slow executions/hour). Disabled until we
+    ;; land a cheaper approximation (cached counter / rewritten query).
+    ;; TODO: re-enable with the new implementation.
+    ;; (quotes/check! cfg {::quotes/id        ::quotes/media-storage-bytes-per-team
+    ;;                     ::quotes/profile-id profile-id
+    ;;                     ::quotes/team-id    team-id
+    ;;                     ::quotes/incr       (:size content)})
+    (db/run! cfg (fn [{:keys [::db/conn] :as cfg}]
+                   ;; We get the minimal file for proper checking if
+                   ;; file is not already deleted
+                   (let [_      (files/get-minimal-file conn file-id)
+                         mobj   (create-file-media-object cfg params)]
 
-  (db/run! cfg (fn [{:keys [::db/conn] :as cfg}]
-                 ;; We get the minimal file for proper checking if
-                 ;; file is not already deleted
-                 (let [_      (files/get-minimal-file conn file-id)
-                       mobj   (create-file-media-object cfg params)]
+                     (db/update! conn :file
+                                 {:modified-at (ct/now)
+                                  :has-media-trimmed false}
+                                 {:id file-id}
+                                 {::db/return-keys false})
 
-                   (db/update! conn :file
-                               {:modified-at (ct/now)
-                                :has-media-trimmed false}
-                               {:id file-id}
-                               {::db/return-keys false})
-
-                   (with-meta mobj
-                     {::audit/replace-props
-                      {:name (:name params)
-                       :file-id file-id
-                       :is-local (:is-local params)
-                       :size (:size content)
-                       :mtype (:mtype content)}})))))
+                     (with-meta mobj
+                       {::audit/replace-props
+                        {:name (:name params)
+                         :file-id file-id
+                         :team-id team-id
+                         :is-local (:is-local params)
+                         :size (:size content)
+                         :mtype (:mtype content)}}))))))
 
 (defn- big-enough-for-thumbnail?
   "Checks if the provided image info is big enough for
@@ -127,15 +138,7 @@
 
 (defn- process-main-image
   [info]
-  (let [path  (:path info)
-        mtype (:mtype info)
-        path  (if (= mtype "image/svg+xml")
-                (let [content   (slurp path)
-                      sanitized (svg/sanitize-svg content)
-                      temp-path (tmp/tempfile :prefix "penpot-svg-" :suffix ".svg" :min-age "5m")]
-                  (spit (str temp-path) sanitized)
-                  temp-path)
-                path)
+  (let [{:keys [path mtype]} (svg/sanitize-svg-upload info)
         hash  (sto/calculate-hash path)
         data  (-> (sto/content path)
                   (sto/wrap-with-hash hash))]
@@ -230,6 +233,8 @@
 (sv/defmethod ::create-file-media-object-from-url
   {::doc/added "1.17"
    ::doc/changes [["2.19" "The optional :id param is rejected with a params-validation error; the server always generates the identifier"]]
+   ::climit/id [[:process-image/by-profile ::rpc/profile-id]
+                [:process-image/global]]
    ::sm/params schema:create-file-media-object-from-url}
   [{:keys [::db/pool] :as cfg} {:keys [::rpc/profile-id file-id] :as params}]
   (files/check-edition-permissions! pool profile-id file-id)
@@ -253,16 +258,7 @@
                     (assoc :from-url? true)
                     (assoc :content content)
                     (assoc :name (d/nilv name "unknown")))]
-
-    ;; NOTE: we use the climit here in a dynamic invocation because we
-    ;; don't want saturate the process-image limit with IO (download
-    ;; of external image)
-
-    (-> cfg
-        (assoc ::climit/id [[:process-image/by-profile (:profile-id params)]
-                            [:process-image/global]])
-        (assoc ::climit/label "create-file-media-object-from-url")
-        (climit/invoke! #(db/run! %1 create-file-media-object %2) params))))
+    (db/run! cfg create-file-media-object params)))
 
 
 ;; --- Clone File Media object (Upload and create from url)
@@ -370,9 +366,11 @@
 (sv/defmethod ::upload-chunk
   {::doc/added "2.17"
    ::sm/params schema:upload-chunk
+   ::rpc/multipart-only-params [:content]
    ::sm/result schema:upload-chunk-result}
   [{:keys [::db/pool] :as cfg}
    {:keys [::rpc/profile-id session-id index content] :as _params}]
+  (media.v/check-upload-path content)
   (let [session (db/tx-run! cfg check-upload-chunk-slot session-id profile-id index content)]
     (l/trc :hint "upload-chunk"
            :session-id session-id
@@ -487,17 +485,43 @@
   [conn session-id]
   (db/exec! conn [sql:get-upload-session-chunks session-id]))
 
+(defn validate-upload-session
+  "Lock an owned upload and return its linked valid chunks. Incomplete,
+  missing and consumed sessions are rejected without reading any blob."
+  [{:keys [::db/conn]} profile-id session-id]
+  (let [session (db/get conn :upload-session {:id session-id :profile-id profile-id}
+                        {::db/for-update true})]
+    (when (:deleted-at session)
+      (ex/raise :type :not-found
+                :code :object-not-found
+                :hint "upload session already consumed"
+                :session-id session-id))
+    (let [chunks (get-upload-chunks conn session-id)]
+      (when (not= (count chunks) (:total-chunks session))
+        (ex/raise :type :validation
+                  :code :missing-chunks
+                  :hint "number of stored chunks does not match expected total"
+                  :session-id session-id
+                  :expected (:total-chunks session)
+                  :found (count chunks)))
+      chunks)))
+
 (defn- concat-chunks
   "Reads all chunk storage objects in order and writes them to a single
   temporary file on the local filesystem. Returns a path to that file."
-  [storage chunks]
+  [storage chunks on-chunk]
   (let [tmp (tmp/tempfile :prefix "penpot.chunked-upload.")]
-    (with-open [^OutputStream out (io/output-stream tmp)]
-      (doseq [{:keys [id]} chunks]
-        (let [sobj  (sto/get-object storage id)
-              bytes (sto/get-object-bytes storage sobj)]
-          (.write out ^bytes bytes))))
-    tmp))
+    (try
+      (with-open [^OutputStream out (io/output-stream tmp)]
+        (doseq [{:keys [id]} chunks]
+          (on-chunk)
+          (let [sobj  (sto/get-object storage id)
+                bytes (sto/get-object-bytes storage sobj)]
+            (.write out ^bytes bytes))))
+      tmp
+      (catch Throwable cause
+        (fs/delete tmp)
+        (throw cause)))))
 
 (defn assemble-chunks
   "Validates that all expected chunks are present for `session-id` and
@@ -508,44 +532,34 @@
   Raises a :validation/:missing-chunks error when the number of stored
   chunks does not match `:total-chunks` recorded in the session row.
   Raises :not-found when the session does not belong to `profile-id` or
-  was already consumed. Marks the session row as consumed (`deleted_at`);
-  the chunk mappings stay until the objects-gc task purges them (touching
-  the chunk objects so storage GC reclaims them), and the session row is
-  purged afterwards."
-  [{:keys [::db/conn] :as cfg} profile-id session-id]
-  (let [session (db/get conn :upload-session {:id session-id :profile-id profile-id})]
-    (when (:deleted-at session)
-      (ex/raise :type :not-found
-                :code :object-not-found
-                :hint "upload session already consumed"
-                :session-id session-id))
-
-    (let [chunks (get-upload-chunks conn session-id)]
-
-      (when (not= (count chunks) (:total-chunks session))
-        (ex/raise :type :validation
-                  :code :missing-chunks
-                  :hint "number of stored chunks does not match expected total"
-                  :session-id session-id
-                  :expected   (:total-chunks session)
-                  :found      (count chunks)))
-
-      (let [storage (sto/resolve cfg ::db/reuse-conn true)
-            path    (concat-chunks storage chunks)
-            size    (reduce #(+ %1 (:size %2)) 0 chunks)]
-
-        ;; NOTE: the session row is only marked (deleted_at) here; the
-        ;; chunk mappings stay until the objects-gc task removes them
-        ;; (before the session row, as the NO ACTION foreign keys
-        ;; require) while touching the chunk objects.
-        (db/update! conn :upload-session
-                    {:deleted-at (ct/now)}
-                    {:id session-id}
-                    {::db/return-keys false})
-
-        {:filename "upload"
-         :path     path
-         :size     size}))))
+  was already consumed. Locks the session row until the caller's transaction
+  ends and marks it as consumed (`deleted_at`); the chunk mappings stay
+  until the objects-gc task purges them (touching the chunk objects so
+  storage GC reclaims them), and the session row is purged afterwards.
+  The optional `on-assembled` callback receives the temporary path before
+  the session update, so a transaction owner can clean it if commit fails."
+  ([cfg profile-id session-id]
+   (assemble-chunks cfg profile-id session-id (constantly nil)))
+  ([cfg profile-id session-id on-chunk]
+   (assemble-chunks cfg profile-id session-id on-chunk (constantly nil)))
+  ([{:keys [::db/conn] :as cfg} profile-id session-id on-chunk on-assembled]
+   (let [chunks  (validate-upload-session cfg profile-id session-id)
+         storage (sto/resolve cfg ::db/reuse-conn true)
+         path    (concat-chunks storage chunks on-chunk)
+         size    (reduce #(+ %1 (:size %2)) 0 chunks)]
+     (try
+       (on-assembled path)
+       ;; The mappings stay until objects-gc touches and removes them.
+       (db/update! conn :upload-session
+                   {:deleted-at (ct/now)}
+                   {:id session-id}
+                   {::db/return-keys false})
+       {:filename "upload"
+        :path     path
+        :size     size}
+       (catch Throwable cause
+         (fs/delete path)
+         (throw cause))))))
 
 ;; --- Chunked Upload: Assemble all chunks into a final media object
 
@@ -573,8 +587,8 @@
                       content (-> content
                                   (assoc :filename (str "upload:" name))
                                   (assoc :mtype mtype)
-                                  (media.v/validate-media-type!)
-                                  (media.v/validate-media-size!))
+                                  (media.v/check-media-type)
+                                  (media.v/check-media-size))
                       mobj    (create-file-media-object cfg (assoc params
                                                                    :from-chunks? true
                                                                    :content content))]
@@ -591,4 +605,3 @@
                       :file-id   file-id
                       :is-local  is-local
                       :mtype     mtype}})))))
-

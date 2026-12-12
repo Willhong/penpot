@@ -19,6 +19,7 @@
    [app.http.errors :as errors]
    [app.http.link-preview :as-alias link-preview]
    [app.http.management :as mgmt]
+   [app.http.mcp-oauth :as-alias mcp-oauth]
    [app.http.middleware :as mw]
    [app.http.security :as sec]
    [app.http.session :as session]
@@ -37,6 +38,7 @@
   (:import
    io.undertow.server.ConnectorStatistics
    io.undertow.Undertow
+   io.undertow.Undertow$ListenerInfo
    org.xnio.management.XnioWorkerMXBean))
 
 (declare router-handler)
@@ -110,8 +112,9 @@
     (when-let [mxbean (some-> server (.getWorker) (.getMXBean))]
       (sample-worker-metrics metrics mxbean))
 
-    (when-let [cs (some-> server (.getListenerInfo) (first) (.getConnectorStatistics))]
-      (sample-connector-metrics metrics state cs))
+    (when-let [^Undertow$ListenerInfo listener (some-> server (.getListenerInfo) (first))]
+      (when-let [cs (.getConnectorStatistics listener)]
+        (sample-connector-metrics metrics state cs)))
 
     (catch Exception cause
       (l/warn :msg "unexpected error on http metrics sampling"
@@ -236,6 +239,7 @@
    [::ws/routes schema:routes]
    [::rpc/routes schema:routes]
    [::oidc/routes schema:routes]
+   [::mcp-oauth/routes schema:routes]
    [::assets/routes schema:routes]
    [::link-preview/routes schema:routes]
    [::debug/routes schema:routes]
@@ -244,25 +248,34 @@
    [::mgmt/routes schema:routes]
    ::session/manager
    ::setup/props
+   ::mtx/metrics
    ::db/pool])
 
 (defmethod ig/assert-key ::router
   [_ params]
   (assert (sm/check schema:router-params params)))
 
+(defn- root-middleware
+  "Middleware chain for routes under the root group. MCP OAuth uses its
+  own chain. Defined as a function so tests can check that the trusted-origin
+  middleware is registered and wraps the middleware that follows it."
+  [cfg]
+  [[mw/server-timing]
+   [mw/trusted-origin]
+   [sec/sec-fetch-metadata]
+   [mw/params]
+   [mw/format-response]
+   [mw/auth {:bearer (partial session/decode-token cfg)
+             :cookie (partial session/decode-token cfg)
+             :token  (partial actoken/decode-token cfg)}]
+   [mw/parse-request (::mtx/metrics cfg)]
+   [mw/errors errors/handle]
+   [mw/restrict-methods]])
+
 (defmethod ig/init-key ::router
   [_ cfg]
   (rr/router
-   [["" {:middleware [[mw/server-timing]
-                      [sec/sec-fetch-metadata]
-                      [mw/params]
-                      [mw/format-response]
-                      [mw/auth {:bearer (partial session/decode-token cfg)
-                                :cookie (partial session/decode-token cfg)
-                                :token  (partial actoken/decode-token cfg)}]
-                      [mw/parse-request]
-                      [mw/errors errors/handle]
-                      [mw/restrict-methods]]}
+   [["" {:middleware (root-middleware cfg)}
 
      (::mtx/routes cfg)
      (::assets/routes cfg)
@@ -277,4 +290,7 @@
 
      (::ws/routes cfg)
      (::oidc/routes cfg)
-     (::rpc/routes cfg)]]))
+     (::rpc/routes cfg)]
+    ;; OAuth owns form parsing, protocol JSON names and cross-origin handling;
+    ;; it must not inherit the RPC transformations and session middleware above.
+    (::mcp-oauth/routes cfg)]))

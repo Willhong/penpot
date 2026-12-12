@@ -28,6 +28,7 @@ mod svg_attrs;
 mod svgraw;
 mod text;
 pub mod text_paths;
+mod text_presentation;
 mod transform;
 
 pub use blend::*;
@@ -127,7 +128,9 @@ impl Type {
             }) => {
                 corners::scale_corners(corners, value);
             }
-            Type::Frame(Frame { corners, layout }) => {
+            Type::Frame(Frame {
+                corners, layout, ..
+            }) => {
                 if let Some(corners) = corners {
                     corners::scale_corners(corners, value);
                 }
@@ -191,6 +194,7 @@ pub struct Shape {
     pub background_blur: Option<Blur>,
     pub opacity: f32,
     pub hidden: bool,
+    pub hide_fill_on_export: bool,
     pub svg: Option<skia::svg::Dom>,
     pub svg_attrs: Option<SvgAttrs>,
     pub shadows: Vec<Shadow>,
@@ -295,6 +299,7 @@ impl Shape {
             vertical_align: VerticalAlign::Top,
             opacity: 1.,
             hidden: false,
+            hide_fill_on_export: false,
             blur: None,
             background_blur: None,
             svg: None,
@@ -345,6 +350,15 @@ impl Shape {
 
     pub fn set_shape_type(&mut self, shape_type: Type) {
         self.shape_type = shape_type;
+        self.sync_text_fill_width();
+    }
+
+    /// Tells the text content whether its parent layout fills its width.
+    fn sync_text_fill_width(&mut self) {
+        let fill_width = self.is_layout_horizontal_fill();
+        if let Type::Text(text) = &mut self.shape_type {
+            text.set_fill_width(fill_width);
+        }
     }
 
     #[allow(dead_code)]
@@ -416,6 +430,22 @@ impl Shape {
 
     pub fn set_clip(&mut self, value: bool) {
         self.clip_content = value;
+        self.invalidate_extrect();
+    }
+
+    /// Replaces the displayed grids of a board. Other shapes have no grids,
+    /// so it does nothing on them.
+    pub fn set_frame_grids(&mut self, grids: Vec<FrameGrid>) {
+        if let Type::Frame(frame) = &mut self.shape_type {
+            frame.grids = grids;
+        }
+    }
+
+    pub fn frame_grids(&self) -> &[FrameGrid] {
+        match &self.shape_type {
+            Type::Frame(frame) => &frame.grids,
+            _ => &[],
+        }
     }
 
     pub fn set_rotation(&mut self, angle: f32) {
@@ -465,6 +495,10 @@ impl Shape {
         self.hidden = value;
     }
 
+    pub fn set_hide_fill_on_export(&mut self, value: bool) {
+        self.hide_fill_on_export = value;
+    }
+
     pub fn svg_transform(&self) -> Option<Matrix> {
         self.svg_transform
     }
@@ -510,6 +544,7 @@ impl Shape {
             z_index,
             align_self,
         });
+        self.sync_text_fill_width();
     }
 
     pub fn clear_layout(&mut self) {
@@ -517,6 +552,7 @@ impl Shape {
         if let Type::Frame(data) = &mut self.shape_type {
             data.layout = None;
         }
+        self.sync_text_fill_width();
     }
 
     // FIXME: These arguments could be grouped or simplified
@@ -1004,16 +1040,14 @@ impl Shape {
         let max_stroke = Stroke::max_bounds_width(self.strokes.iter(), self.is_open());
 
         let mut rect = bounds.to_rect();
-        for shadow in self.shadows_visible() {
-            if !shadow.hidden() {
-                if let Some(filter) = shadow.get_drop_shadow_filter() {
-                    let mut source = rect;
-                    if mitered && shadow.spread > 0.0 {
-                        let tip = (MITER_LIMIT - 1.0) * (max_stroke + shadow.spread);
-                        source.outset((tip, tip));
-                    }
-                    rect.join(filter.compute_fast_bounds(source));
+        for shadow in self.drop_shadows_visible() {
+            if let Some(filter) = shadow.get_drop_shadow_filter() {
+                let mut source = rect;
+                if mitered && shadow.spread > 0.0 {
+                    let tip = (MITER_LIMIT - 1.0) * (max_stroke + shadow.spread);
+                    source.outset((tip, tip));
                 }
+                rect.join(filter.compute_fast_bounds(source));
             }
         }
         Bounds::from_rect(&rect)
@@ -1147,8 +1181,26 @@ impl Shape {
         extrect
     }
 
-    fn own_extrect_bounds(&self) -> Bounds {
+    pub(crate) fn own_extrect_bounds(&self) -> Bounds {
         self.expand_own_bounds(self.own_base_bounds(), true)
+    }
+
+    /// Bounds for a headless export rooted at this shape.
+    ///
+    /// Frames keep the classic board-box crop of overflowing children, but
+    /// still expand by their own strokes / drop shadows / layer blur so those
+    /// effects are not clipped (parity with single-export `extrect` for the
+    /// board itself). Other shapes use full [`Self::extrect`].
+    pub fn export_root_bounds(&self, tree: ShapesPoolRef, scale: f32) -> math::Rect {
+        if matches!(self.shape_type, Type::Frame(_)) {
+            let mut bounds = self.own_extrect_bounds();
+            if !self.transform.is_identity() {
+                bounds.transform_mut(&self.centered_transform());
+            }
+            bounds.to_rect()
+        } else {
+            self.extrect(tree, scale)
+        }
     }
 
     /// The shape's own geometry bounds, before stroke/shadow/blur margins.
@@ -1269,8 +1321,10 @@ impl Shape {
         self.cap_bounds_margin() > 0.0
     }
 
-    pub fn mask_id(&self) -> Option<&Uuid> {
-        self.children.first()
+    pub fn mask_id(&self) -> Option<Uuid> {
+        self.is_masked_group()
+            .then(|| self.children.first().copied())
+            .flatten()
     }
 
     pub fn children_count(&self) -> usize {
@@ -1480,6 +1534,12 @@ impl Shape {
             .filter(|shadow| shadow.style() == ShadowStyle::Drop && !shadow.hidden())
     }
 
+    pub fn clears_drop_shadow_underneath(&self) -> bool {
+        !matches!(self.shape_type, Type::Text(_))
+            && self.has_fills()
+            && !self.fills.iter().any(Fill::is_opaque)
+    }
+
     #[allow(dead_code)]
     pub fn inner_shadows(&self) -> impl DoubleEndedIterator<Item = &Shadow> {
         self.shadows
@@ -1493,10 +1553,6 @@ impl Shape {
             .iter()
             .rev()
             .filter(|shadow| shadow.style() == ShadowStyle::Inner && !shadow.hidden())
-    }
-
-    pub fn shadows_visible(&self) -> impl DoubleEndedIterator<Item = &Shadow> {
-        self.shadows.iter().rev().filter(|shadow| !shadow.hidden())
     }
 
     pub fn to_path_transform(&self) -> Option<Matrix> {
@@ -1528,6 +1584,7 @@ impl Shape {
         if let Type::Text(old_text_content) = &self.shape_type {
             let new_text_content = TextContent::new(self.selrect, old_text_content.grow_type());
             self.shape_type = Type::Text(new_text_content);
+            self.sync_text_fill_width();
         }
     }
 
@@ -1722,12 +1779,15 @@ impl Shape {
         for st in structure {
             match st.entry_type {
                 StructureEntryType::AddChild => {
-                    if result.is_empty() {
-                        result.insert(st.id);
-                    } else {
-                        let index = usize::min(result.len() - 1, st.index as usize);
-                        result.shift_insert(index, st.id);
-                    }
+                    // Same as `d/insert-at-index`: the index counts the child
+                    // at its old position.
+                    let index = st.index as usize;
+                    let index = match result.get_index_of(&st.id) {
+                        Some(current) if current < index => usize::min(index - 1, result.len() - 1),
+                        Some(_) => index,
+                        None => usize::min(index, result.len()),
+                    };
+                    result.shift_insert(index, st.id);
                 }
                 StructureEntryType::RemoveChild => {
                     to_remove.insert(&st.id);
@@ -1764,6 +1824,11 @@ impl Shape {
             Some(LayoutItem { is_absolute, .. }) => *is_absolute,
             _ => false,
         }
+    }
+
+    /// Whether flex layout places this shape: neither absolute nor hidden.
+    pub fn is_in_flow(&self) -> bool {
+        !self.is_absolute() && !self.hidden()
     }
 
     pub fn z_index(&self) -> i32 {
@@ -1818,6 +1883,10 @@ impl Shape {
         !self.fills.is_empty()
     }
 
+    pub fn has_only_image_fills(&self) -> bool {
+        has_only_image_fills(&self.fills)
+    }
+
     /// Whether this fill-less leaf paints its group's fills (SVG inheritance,
     /// broken by `fill="none"`).
     pub fn inherits_fills(&self) -> bool {
@@ -1841,61 +1910,6 @@ impl Shape {
             }
         }
         Vec::new()
-    }
-
-    /// Determines if this frame or group can be flattened (doesn't affect children visually)
-    /// A container can be flattened if it has no visual effects that affect its children
-    /// and doesn't render its own content (no fills/strokes)
-    pub fn can_flatten(&self) -> bool {
-        // Only frames and groups can be flattened
-        if !matches!(self.shape_type, Type::Frame(_) | Type::Group(_)) {
-            return false;
-        }
-
-        // Cannot flatten if it has visual effects that affect children:
-
-        if self.clip_content {
-            return false;
-        }
-
-        if !self.transform.is_identity() {
-            return false;
-        }
-
-        if self.opacity != 1.0 {
-            return false;
-        }
-
-        if self.blend_mode() != BlendMode::default() {
-            return false;
-        }
-
-        if self.blur.is_some() || self.background_blur.is_some() {
-            return false;
-        }
-
-        if !self.shadows.is_empty() {
-            return false;
-        }
-
-        if let Type::Group(group) = &self.shape_type {
-            if group.masked {
-                return false;
-            }
-        }
-
-        if self.hidden {
-            return false;
-        }
-
-        // If the container itself has fills/strokes, it renders something visible
-        // We cannot flatten containers that render their own background/border
-        // because they need to be rendered even if they don't affect children
-        if self.has_fills() || self.has_visible_strokes() {
-            return false;
-        }
-
-        true
     }
 
     /// Checks if this shape needs a layer for rendering due to visual effects
@@ -1940,20 +1954,26 @@ impl Shape {
         }
     }
 
-    /// How far the masked-group layer filter reaches past the content, in
-    /// document units: the widest drop shadow plus the layer blur.
-    pub fn masked_group_filter_reach(&self) -> f32 {
+    /// How far this frame or group's effects carry its descendants' pixels
+    /// past their own bounds, in document units: a group's widest drop shadow
+    /// (a masked group's layer filter casts it, other groups' texts repeat
+    /// it) plus the layer blur.
+    pub fn children_reach(&self) -> f32 {
         let reach = |filter: Option<skia::ImageFilter>| {
             filter.map_or(0.0, |f| {
                 let r = f.compute_fast_bounds(math::Rect::default());
                 (-r.left).max(-r.top).max(r.right).max(r.bottom)
             })
         };
-        let shadows = self
-            .drop_shadows_visible()
-            .map(|shadow| reach(shadow.get_drop_shadow_filter()))
-            .fold(0.0, f32::max);
-        let blur = self.masked_group_layer_blur().map_or(0.0, |blur| {
+        let shadows = match self.shape_type {
+            Type::Group(_) => self
+                .drop_shadows_visible()
+                .map(|shadow| reach(shadow.get_drop_shadow_filter()))
+                .fold(0.0, f32::max),
+            Type::Frame(_) => 0.0,
+            _ => return 0.0,
+        };
+        let blur = self.visible_layer_blur().map_or(0.0, |blur| {
             let sigma = radius_to_sigma(blur.value);
             reach(skia::image_filters::blur((sigma, sigma), None, None, None))
         });
@@ -1983,6 +2003,25 @@ impl Shape {
                 scaled.scale_to_device(scale);
                 scaled
             })
+    }
+
+    /// Source graphic with every visible inner shadow of the masked group over
+    /// it, for the CPU export renderer; `None` without inner shadows.
+    pub fn masked_group_inner_shadow_filter(&self) -> Option<skia::ImageFilter> {
+        if !self.is_masked_group() {
+            return None;
+        }
+
+        let mut layers: Vec<Option<skia::ImageFilter>> = vec![None];
+        for shadow in self.inner_shadows_visible() {
+            layers.push(shadow.get_inner_shadow_filter());
+        }
+
+        if layers.len() > 1 {
+            skia::image_filters::merge(layers, None)
+        } else {
+            None
+        }
     }
 
     /// Image filter for the `save_layer` that wraps a masked group, i.e. for
@@ -2077,14 +2116,19 @@ impl Shape {
     /// (`render_direct_frame_drop_shadow`) instead of filter surfaces and
     /// descendant silhouettes.
     ///
-    /// Requires at least one fill; fill opacity/type does not matter because the fast
-    /// path shadows the frame geometry as a solid mask.
+    /// Requires at least one fill; fill opacity does not matter because the fast
+    /// path shadows the frame geometry as a solid mask. Image-only fills take the
+    /// slow path so children over transparent image areas still cast.
     ///
     /// The fast path draws fill geometry only. On the slow path, visible strokes also
     /// contribute to the shadow silhouette, so frames with outer/center strokes can
-    /// look slightly narrower here. We keep them eligible anyway for performance.
+    /// look slightly narrower here.
     pub fn uses_direct_container_drop_shadow(&self, tree: ShapesPoolRef) -> bool {
         if !self.is_filled_frame() {
+            return false;
+        }
+        // Image fills can have alpha holes; the fast path would skip child silhouettes.
+        if self.has_only_image_fills() {
             return false;
         }
         if self.blend_mode() != BlendMode::default() {
@@ -2106,8 +2150,14 @@ impl Shape {
 
     /// When true, the container's own fill shadow mask is enough and descendant
     /// silhouettes can be skipped (same geometry assumption as the direct path).
+    /// A clipping frame covers its content wherever it goes; any other frame
+    /// needs every descendant inside it.
+    /// Image-only fills never cover: PNG alpha can leave holes over children.
     pub fn container_fill_covers_shadow_descendants(&self, tree: ShapesPoolRef) -> bool {
-        self.is_filled_frame() && self.descendants_contained_for_frame_shadow(tree, self.selrect())
+        self.is_filled_frame()
+            && !self.has_only_image_fills()
+            && (self.clip_content
+                || self.descendants_contained_for_frame_shadow(tree, self.selrect()))
     }
 
     fn is_filled_frame(&self) -> bool {
@@ -2155,20 +2205,6 @@ impl Shape {
         true
     }
 
-    pub fn drop_shadow_paints(&self) -> Vec<skia_safe::Paint> {
-        let drop_shadows: Vec<&Shadow> = self.drop_shadows_visible().collect();
-
-        drop_shadows
-            .into_iter()
-            .map(|shadow| {
-                let mut paint = skia_safe::Paint::default();
-                let filter = shadow.get_drop_shadow_filter();
-                paint.set_image_filter(filter);
-                paint
-            })
-            .collect()
-    }
-
     pub fn inner_shadow_paints(&self) -> Vec<skia_safe::Paint> {
         let inner_shadows: Vec<&Shadow> = self.inner_shadows_visible().collect();
 
@@ -2199,6 +2235,48 @@ mod tests {
 
     fn any_shape() -> Shape {
         Shape::new(Uuid::nil())
+    }
+
+    fn add_child(shape: &mut Shape, id: Uuid, index: u32) {
+        shape.apply_structure(&vec![StructureEntry::new(
+            StructureEntryType::AddChild,
+            index,
+            Uuid::nil(),
+            id,
+            0.0,
+        )]);
+    }
+
+    #[test]
+    fn add_child_index_counts_the_child_at_its_old_position() {
+        let ids: Vec<Uuid> = (1..=4).map(|i| Uuid::from_u64_pair(0, i)).collect();
+        let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+
+        let cases = [
+            (b, 4, vec![a, c, d, b]),
+            (b, 3, vec![a, c, b, d]),
+            (b, 2, vec![a, b, c, d]),
+            (b, 1, vec![a, b, c, d]),
+            (d, 0, vec![d, a, b, c]),
+        ];
+
+        for (id, index, expected) in cases {
+            let mut shape = any_shape();
+            shape.children = ids.clone();
+            add_child(&mut shape, id, index);
+            assert_eq!(shape.children, expected, "move {id} to {index}");
+        }
+    }
+
+    #[test]
+    fn add_child_inserts_a_new_child_at_the_end() {
+        let ids: Vec<Uuid> = (1..=3).map(|i| Uuid::from_u64_pair(0, i)).collect();
+        let new_id = Uuid::from_u64_pair(0, 9);
+
+        let mut shape = any_shape();
+        shape.children = ids.clone();
+        add_child(&mut shape, new_id, 3);
+        assert_eq!(shape.children, [ids, vec![new_id]].concat());
     }
 
     #[test]
@@ -2329,6 +2407,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn children_reach_covers_a_visible_layer_blur_or_group_drop_shadow() {
+        let shape_of = |shape_type| {
+            let mut shape = any_shape();
+            shape.set_shape_type(shape_type);
+            shape
+        };
+        let group = |masked| shape_of(Type::Group(Group { masked }));
+        let frame = |clip| {
+            let mut shape = shape_of(Type::Frame(Frame::default()));
+            shape.clip_content = clip;
+            shape
+        };
+        let rect = || shape_of(Type::Rect(Rect::default()));
+        let blur = |hidden| Some(Blur::new(BlurType::LayerBlur, hidden, 10.0));
+        // (shape, layer blur, drop shadow, reaches)
+        let cases = [
+            (group(false), None, false, false),
+            (group(false), blur(false), false, true),
+            (frame(false), blur(false), false, true),
+            (frame(true), blur(false), false, true),
+            (group(false), blur(true), false, false),
+            (group(false), None, true, true),
+            // A board's shadow is cast by the board, not repeated by children.
+            (frame(false), None, true, false),
+            // A masked group applies both through its layer filter.
+            (group(true), blur(false), true, true),
+            // Only containers have descendants to carry.
+            (rect(), blur(false), true, false),
+        ];
+        for (i, (mut shape, blur, has_shadow, reaches)) in cases.into_iter().enumerate() {
+            shape.set_blur(blur);
+            if has_shadow {
+                shape.add_shadow(drop_shadow(4.0, 0.0, (30.0, 0.0)));
+            }
+            assert_eq!(shape.children_reach() > 0.0, reaches, "case {i}");
+        }
+
+        // A shadow reaches past its offset.
+        let mut shadowed = group(false);
+        shadowed.add_shadow(drop_shadow(4.0, 0.0, (30.0, 0.0)));
+        assert!(shadowed.children_reach() > 30.0);
+    }
+
     fn masked_group_with(shadows: Vec<Shadow>, blur: Option<Blur>) -> Shape {
         let mut shape = any_shape();
         shape.set_shape_type(Type::Group(Group { masked: true }));
@@ -2375,6 +2497,28 @@ mod tests {
 
     fn unit_rect() -> math::Rect {
         math::Rect::from_ltrb(0.0, 0.0, 100.0, 100.0)
+    }
+
+    #[test]
+    fn masked_group_inner_shadow_filter_needs_an_inner_shadow() {
+        let drop_only = masked_group_with(vec![drop_shadow(4.0, 0.0, (10.0, 10.0))], None);
+        assert!(drop_only.masked_group_inner_shadow_filter().is_none());
+
+        let inner = masked_group_with(vec![inner_shadow(4.0, (10.0, 10.0))], None);
+        assert!(inner.masked_group_inner_shadow_filter().is_some());
+
+        let mut unmasked = inner.clone();
+        unmasked.set_masked(false);
+        assert!(unmasked.masked_group_inner_shadow_filter().is_none());
+    }
+
+    #[test]
+    fn masked_group_inner_shadow_filter_keeps_imperceptible_shadows() {
+        // Too small for the workspace filter at 1x, but export draws it.
+        let shape = masked_group_with(vec![inner_shadow(1.0, (0.0, 0.0))], None);
+
+        assert!(shape.masked_group_layer_filter(1.0, false, false).is_none());
+        assert!(shape.masked_group_inner_shadow_filter().is_some());
     }
 
     #[test]
@@ -2505,7 +2649,7 @@ mod tests {
         let content_b = Uuid::new_v4();
         group.children = vec![mask_id, content_a, content_b];
 
-        assert_eq!(group.mask_id(), Some(&mask_id));
+        assert_eq!(group.mask_id(), Some(mask_id));
 
         let content: Vec<Uuid> = group.children_ids_iter(false).copied().collect();
         assert_eq!(content.len(), 2);
@@ -2550,6 +2694,35 @@ mod tests {
 
         assert!(extrect.right > 50.0 + 20.0);
         assert!(extrect.bottom > 50.0 + 20.0);
+    }
+
+    /// Inner shadows are drawn inside the shape; they must not inflate export
+    /// size (WebGL PNG surface uses `extrect`). Regression for #12386.
+    #[test]
+    fn leaf_extrect_ignores_inner_shadow_offset() {
+        let mut pool = ShapesPool::new();
+        pool.initialize(1);
+
+        let shape_id = Uuid::new_v4();
+        {
+            let shape = pool.add_shape(shape_id);
+            shape.set_shape_type(Type::Rect(Rect::default()));
+            shape.set_selrect(0.0, 0.0, 200.0, 200.0);
+            shape.add_shadow(inner_shadow(0.0, (0.0, 1.0)));
+        }
+
+        let shape = pool.get(&shape_id).expect("shape should exist");
+        let baseline = {
+            let mut no_shadow = shape.clone();
+            no_shadow.clear_shadows();
+            no_shadow.calculate_extrect(&pool, 1.0)
+        };
+        let extrect = shape.calculate_extrect(&pool, 1.0);
+
+        assert_eq!(extrect.height(), baseline.height());
+        assert_eq!(extrect.width(), baseline.width());
+        assert_eq!(extrect.height(), 200.0);
+        assert_eq!(extrect.width(), 200.0);
     }
 
     #[test]
@@ -2628,7 +2801,7 @@ mod tests {
     }
 
     #[test]
-    fn frame_with_any_fill_uses_direct_container_drop_shadow() {
+    fn frame_with_solid_fill_uses_direct_container_drop_shadow() {
         for (fill, opacity) in [
             (Fill::Solid(SolidColor(skia::Color::WHITE)), 1.0),
             (
@@ -2640,6 +2813,17 @@ mod tests {
             let frame = pool.get(&frame_id).expect("frame");
             assert!(frame.uses_direct_container_drop_shadow(&pool));
         }
+    }
+
+    #[test]
+    fn frame_with_image_fill_rejects_direct_container_drop_shadow() {
+        let (pool, frame_id) = frame_with_fill_and_child(
+            Fill::Image(ImageFill::new(Uuid::new_v4(), 255, 64, 64, true)),
+            1.0,
+        );
+        let frame = pool.get(&frame_id).expect("frame");
+        assert!(!frame.uses_direct_container_drop_shadow(&pool));
+        assert!(!frame.container_fill_covers_shadow_descendants(&pool));
     }
 
     #[test]
@@ -2690,6 +2874,7 @@ mod tests {
 
         let frame = pool.get(&frame_id).expect("frame");
         assert!(frame.uses_direct_container_drop_shadow(&pool));
+        assert!(frame.container_fill_covers_shadow_descendants(&pool));
     }
 
     #[test]

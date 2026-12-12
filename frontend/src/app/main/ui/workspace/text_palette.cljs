@@ -14,10 +14,9 @@
    [app.main.refs :as refs]
    [app.main.store :as st]
    [app.main.ui.context :as ctx]
-   [app.main.ui.icons :as deprecated-icon]
+   [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
    [app.util.dom :as dom]
    [app.util.i18n :refer [tr]]
-   [app.util.object :as obj]
    [cuerdas.core :as str]
    [rumext.v2 :as mf]))
 
@@ -33,21 +32,11 @@
         (mf/use-callback
          (mf/deps typography selected-ids file-id current-file-id)
          (fn []
-           (let [attrs (merge
-                        {:typography-ref-file file-id
-                         :typography-ref-id (:id typography)}
-                        (dissoc typography :id :name))]
-
-             (st/emit! (ev/event
-                        {::ev/name "use-library-typography"
-                         ::ev/origin "text-palette"
-                         :external-library (not= file-id current-file-id)}))
-             (run! #(st/emit!
-                     (dwt/update-text-attrs
-                      {:id %
-                       :editor (get @refs/workspace-editor-state %)
-                       :attrs attrs}))
-                   selected-ids))))]
+           (st/emit! (ev/event
+                      {::ev/name "use-library-typography"
+                       ::ev/origin "text-palette"
+                       :external-library (not= file-id current-file-id)})
+                     (dwt/apply-typography (into #{} selected-ids) typography file-id))))]
     [:div {:on-click handle-click
            :class (stl/css-case :typography-item true
                                 :mid-item (<= size 72)
@@ -90,7 +79,6 @@
         offset         (:offset @state 0)
         max-offset     (- (count current-typographies)
                           visible)
-        container (mf/use-ref nil)
 
 
         on-left-arrow-click
@@ -130,11 +118,6 @@
        (let [fonts (into #{} (keep :font-id) current-typographies)]
          (run! f/ensure-loaded! fonts))))
 
-    (mf/use-layout-effect
-     #(let [dom   (mf/ref-val container)
-            width (obj/get dom "clientWidth")]
-        (swap! state assoc :width width)))
-
     (mf/with-effect [width selected]
       (when (not= 0 (:offset @state))
         (swap! state assoc :offset 0)))
@@ -144,10 +127,10 @@
      (when show-arrows?
        [:button {:class (stl/css :left-arrow)
                  :disabled (= offset 0)
-                 :on-click on-left-arrow-click} deprecated-icon/arrow])
+                 :on-click on-left-arrow-click}
+        [:> icon* {:icon-id i/arrow :class (stl/css :arrow-icon)}]])
 
      [:div {:class (stl/css :text-palette-content)
-            :ref container
             :on-wheel on-wheel}
       (if (empty? current-typographies)
         [:div {:class (stl/css :text-palette-empty)
@@ -173,7 +156,8 @@
      (when show-arrows?
        [:button {:class (stl/css :right-arrow)
                  :disabled (= offset max-offset)
-                 :on-click on-right-arrow-click} deprecated-icon/arrow])]))
+                 :on-click on-right-arrow-click}
+        [:> icon* {:icon-id i/arrow :class (stl/css :arrow-icon)}]])]))
 
 (mf/defc text-palette*
   {::mf/wrap [mf/memo]}

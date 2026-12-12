@@ -12,7 +12,7 @@ declare module "@penpot/plugins-runtime/api" {
 
 declare module "@penpot/mcp-plugin/console" {
     /**
-     * The MCP plugin's capturing console (`plugin/src/task-handlers/ExecuteCodeTaskHandler.ts`).
+     * The MCP plugin's capturing console (`plugin/src/ExecuteCodeTaskConsole.ts`).
      */
     export class ExecuteCodeTaskConsole {
         resetLog(): void;

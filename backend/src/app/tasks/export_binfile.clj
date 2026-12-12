@@ -8,7 +8,9 @@
   "The `:export-binfile` job: it produces the `.penpot` artifact of the
   set of files frozen in its params."
   (:require
+   [app.binfile.common :as bfc]
    [app.binfile.jobs :as bfj]
+   [app.binfile.v3 :as bf.v3]
    [app.common.schema :as sm]
    [app.db :as db]
    [app.jobs :as jobs]
@@ -22,11 +24,18 @@
 
 (def schema:params
   "Business params of an export: the files to export, frozen when the job
-  was created, and how their libraries are handled."
+  was created, how their libraries are handled, and the base URI the
+  download link must use once the job runs outside the request."
   [:map {:title "export-binfile-params" :closed true}
    [:file-ids    [::sm/set ::sm/uuid]]
    [:export-type [::sm/one-of #{:include-libraries :merge-libraries
-                                :detach-libraries :link-later}]]])
+                                :detach-libraries :link-later}]]
+   [:public-uri  {:optional true} ::sm/text]])
+
+(def schema:create-params
+  "Business params an export caller may provide. The backend adds the base
+  URI after validating the request origin."
+  (sm/dissoc-key schema:params :public-uri))
 
 (def ^:private artifact
   "What the user sees of the package an export produces. A single name
@@ -64,14 +73,19 @@
     (doseq [file-id file-ids]
       (files/check-read-permissions! cfg profile-id file-id))
 
-    (let [output (tmp/tempfile* :suffix ".penpot")]
+    (let [output (tmp/tempfile* :suffix ".penpot")
+          cfg    (bfc/export-cfg cfg {:file-ids    file-ids
+                                      :export-type (:export-type params)
+                                      :output      output})]
       (try
-        (bfj/export-files cfg context {:ids         file-ids
-                                       :export-type (:export-type params)
-                                       :output      output})
-        (let [resource (js/put-resource cfg profile-id
-                                        (assoc artifact :content (sto/content output)))]
-          {:result      (check-result (dissoc resource :resource-id))
+        (bfj/check-active cfg context)
+        (bfj/run cfg context bf.v3/export-files!)
+        (let [resource (->> (assoc artifact
+                                   :content    (sto/content output)
+                                   :public-uri (:public-uri params))
+                            (js/put-resource cfg profile-id))
+              result   (check-result (dissoc resource :resource-id))]
+          {:result result
            :resource-id (:resource-id resource)})
         (finally
           (fs/delete output))))))

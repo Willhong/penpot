@@ -7,6 +7,7 @@ import { ExecutorError } from "./executor/ExecutorError";
 import type { ExecuteParams, ExecutionResult } from "./executor/ExecutorProtocol";
 import { ExecutorConfig } from "./executor/ExecutorConfig";
 import type { JobReporter } from "./executor/ExecutionJobs";
+import { RollbackNotices } from "./RollbackNotices";
 
 /**
  * An empty arguments class for tools that do not require any parameters.
@@ -48,9 +49,23 @@ export abstract class Tool<TArgs extends object> {
      * Executes the tool with automatic validation and type safety.
      *
      * This method handles the unknown args from the MCP protocol,
-     * delegating to the type-safe implementation.
+     * delegating to the type-safe implementation. A rollback reported by a
+     * plugin task during the execution puts a warning first in the response.
      */
     async execute(args: unknown, signal?: AbortSignal): Promise<ToolResponse> {
+        const [response, rollbacks] = await this.mcpServer.pluginBridge.rollbackNotices.collect(() =>
+            this.executeAndReport(args, signal)
+        );
+        return RollbackNotices.withNotice(response, rollbacks);
+    }
+
+    /**
+     * Executes the tool logic, turning a failure into an error response.
+     *
+     * @param args - the tool arguments
+     * @param signal - aborts the execution when the client cancels the request
+     */
+    private async executeAndReport(args: unknown, signal?: AbortSignal): Promise<ToolResponse> {
         const executionId = ++Tool.executionCounter;
         try {
             let argsInstance: TArgs = args as TArgs;
@@ -73,7 +88,9 @@ export abstract class Tool<TArgs extends object> {
                 this.getToolName(),
                 error instanceof ExecutorError ? `[${error.code}]` : error
             );
-            return new TextResponse(`Tool execution failed: ${String(error)}`);
+            const response = new TextResponse(`Tool execution failed: ${String(error)}`);
+            response.isError = true;
+            return response;
         }
     }
 

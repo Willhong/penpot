@@ -1,9 +1,12 @@
-use skia_safe::{self as skia, Canvas, Paint, RRect};
+use std::borrow::Cow;
+
+use skia_safe::{self as skia, Canvas, Matrix, Paint, RRect};
 
 use crate::error::Result;
 use crate::shapes::{
-    circle_segments_local, merge_fills, radius_to_sigma, rect_segments_local, stroke_to_path,
-    BlurType, Fill, Frame, Path, Rect, Shape, Stroke, StrokeKind, StrokeStyle, Type,
+    circle_segments_local, has_only_image_fills, merge_fills, radius_to_sigma, rect_segments_local,
+    stroke_to_path, BlurType, Fill, Frame, Path, Rect, Shape, SolidColor, Stroke, StrokeKind,
+    StrokeStyle, Type,
 };
 use crate::state::ShapesPoolRef;
 use crate::uuid::Uuid;
@@ -30,6 +33,11 @@ pub(super) struct VectorRenderer<'a> {
     /// techniques that `SkSVGDevice` drops: draw fills individually and emit
     /// solid Inner/Outer strokes as filled outlines.
     compose_fills: bool,
+    /// Set when an enclosing layer already applies the shape's layer blur.
+    blur_in_layer: bool,
+    /// Set inside a container's drop-shadow pass, to its spread: text glyphs
+    /// paint opaque and image fills grow by the spread.
+    silhouette: Option<f32>,
 }
 
 impl<'a> VectorRenderer<'a> {
@@ -44,6 +52,8 @@ impl<'a> VectorRenderer<'a> {
             shared,
             scale,
             compose_fills,
+            blur_in_layer: false,
+            silhouette: None,
         }
     }
 
@@ -51,9 +61,10 @@ impl<'a> VectorRenderer<'a> {
     ///
     /// SVG export (`compose_fills == false`) returns `None`: `SkSVGDevice` drops
     /// paint image-filters (the shape would vanish). Layer blur is re-emitted as
-    /// a native SVG `<filter>` wrapper instead.
+    /// a native SVG `<filter>` wrapper instead. Also `None` inside a layer
+    /// that already blurs, or the shape would blur twice.
     fn layer_blur_filter(&self, shape: &Shape) -> Option<skia::ImageFilter> {
-        if !self.compose_fills {
+        if !self.compose_fills || self.blur_in_layer {
             return None;
         }
         shape.image_filter(1.)
@@ -64,6 +75,13 @@ impl ShapeRenderer for VectorRenderer<'_> {
     fn draw_fills(&mut self, shape: &Shape, fills: &[Fill]) -> Result<()> {
         if fills.is_empty() {
             return Ok(());
+        }
+
+        if let Some(spread) = self
+            .silhouette
+            .filter(|&spread| spread > 0.0 && has_only_image_fills(fills))
+        {
+            return draw_image_silhouette(self.shared, self.canvas, shape, fills, spread);
         }
 
         let blur_filter = self.layer_blur_filter(shape);
@@ -121,21 +139,40 @@ impl ShapeRenderer for VectorRenderer<'_> {
 
     fn draw_drop_shadows(&mut self, shape: &Shape) -> Result<()> {
         let layer_bounds = shape.layer_bounds();
+        self.canvas.save();
+        clip_out_drop_shadow_underneath(self.canvas, shape, &Matrix::default());
         for shadow in shape.drop_shadows_visible() {
-            if let Some(filter) = shadow.get_drop_shadow_filter() {
+            if let Some(filter) = shadow.get_drop_shadow_blur_filter() {
                 let mut paint = Paint::default();
                 paint.set_image_filter(filter);
                 let layer_rec = skia::canvas::SaveLayerRec::default()
                     .bounds(&layer_bounds)
                     .paint(&paint);
                 self.canvas.save_layer(&layer_rec);
-                let mut fill_paint = Paint::default();
-                fill_paint.set_anti_alias(true);
-                fill_paint.set_color(skia::Color::BLACK);
-                draw_shape_geometry(self.canvas, shape, &fill_paint);
+                if shape.has_only_image_fills() {
+                    draw_image_silhouette(
+                        self.shared,
+                        self.canvas,
+                        shape,
+                        &shape.fills,
+                        shadow.spread,
+                    )?;
+                } else {
+                    let mut fill_paint = Paint::default();
+                    fill_paint.set_anti_alias(true);
+                    fill_paint.set_color(skia::Color::BLACK);
+                    // Spread as a mitered outline: Skia's dilate filter runs as
+                    // SkSL per pixel on CPU canvases, which takes minutes.
+                    if shadow.spread > 0.0 {
+                        fill_paint.set_style(skia::PaintStyle::StrokeAndFill);
+                        fill_paint.set_stroke_width(2.0 * shadow.spread);
+                    }
+                    draw_shape_geometry(self.canvas, shape, &fill_paint);
+                }
                 self.canvas.restore();
             }
         }
+        self.canvas.restore();
         Ok(())
     }
 
@@ -183,13 +220,17 @@ impl ShapeRenderer for VectorRenderer<'_> {
         };
 
         let text_content = text_content.new_bounds(shape.selrect());
-        let mut paragraph_builders = text_content.paragraph_builder_group_from_text(None);
+        let mut paragraph_builders =
+            text_content.paragraph_builder_group_from_text(Some(self.silhouette.is_some()));
         let blur_filter = self.layer_blur_filter(shape);
 
         // Text drop shadows: one filter layer per shadow over fill + stroke
-        // silhouettes (mirrors GPU `render_text_shadows`).
-        let drop_shadows = shape.drop_shadow_paints();
-        if !drop_shadows.is_empty() {
+        // silhouettes (mirrors GPU `render_text_shadows`). Spread grows the
+        // glyphs through strokes (`spread_shape`).
+        let layer_bounds = shape.layer_bounds();
+        for shadow in shape.drop_shadows_visible() {
+            let spread = spread_shape(shape, shadow.spread);
+            let shape: &Shape = &spread;
             let shadow_stroke_outset = Stroke::max_bounds_width(shape.visible_strokes(), false);
             let mut shadow_paragraphs = text_content.paragraph_builder_group_from_text(Some(true));
             let mut stroke_shadow_groups: Vec<(StrokeKind, _)> = shape
@@ -209,67 +250,66 @@ impl ShapeRenderer for VectorRenderer<'_> {
                 })
                 .collect();
 
-            let layer_bounds = shape.layer_bounds();
-            for shadow_paint in &drop_shadows {
-                self.canvas.save_layer(
-                    &skia::canvas::SaveLayerRec::default()
-                        .bounds(&layer_bounds)
-                        .paint(shadow_paint),
-                );
+            let mut shadow_paint = Paint::default();
+            shadow_paint.set_image_filter(shadow.get_drop_shadow_blur_filter());
+            self.canvas.save_layer(
+                &skia::canvas::SaveLayerRec::default()
+                    .bounds(&layer_bounds)
+                    .paint(&shadow_paint),
+            );
 
-                text::render_overlay_emoji(
-                    self.canvas,
-                    shape,
-                    &mut shadow_paragraphs,
-                    None,
-                    blur_filter.as_ref(),
-                    None,
-                    None,
-                )?;
+            text::render_overlay_emoji(
+                self.canvas,
+                shape,
+                &mut shadow_paragraphs,
+                None,
+                blur_filter.as_ref(),
+                None,
+                None,
+            )?;
 
-                for (kind, stroke_paragraphs) in &mut stroke_shadow_groups {
-                    if *kind == StrokeKind::Inner {
-                        // Inner stroke masked by the glyph fill (outset 0 here).
-                        let mut fill_builders =
-                            text_content.paragraph_builder_group_from_text(Some(true));
-                        text::render_inner_stroke(
-                            None,
-                            Some(self.canvas),
-                            shape,
-                            stroke_paragraphs,
-                            &mut fill_builders,
-                            None,
-                            blur_filter.as_ref(),
-                            0.0,
-                            None,
-                        )?;
-                    } else if *kind == StrokeKind::Outer {
-                        text::render_outer_stroke(
-                            None,
-                            Some(self.canvas),
-                            shape,
-                            stroke_paragraphs,
-                            None,
-                            blur_filter.as_ref(),
-                            0.0,
-                            None,
-                        )?;
-                    } else {
-                        text::render_with_bounds_outset_overlay_emoji(
-                            self.canvas,
-                            shape,
-                            stroke_paragraphs,
-                            None,
-                            blur_filter.as_ref(),
-                            shadow_stroke_outset,
-                            None,
-                            None,
-                        )?;
-                    }
+            for (kind, stroke_paragraphs) in &mut stroke_shadow_groups {
+                if *kind == StrokeKind::Inner {
+                    // Inner stroke masked by the glyph fill (outset 0 here).
+                    let mut fill_builders =
+                        text_content.paragraph_builder_group_from_text(Some(true));
+                    text::render_inner_stroke(
+                        None,
+                        Some(self.canvas),
+                        shape,
+                        stroke_paragraphs,
+                        &mut fill_builders,
+                        None,
+                        blur_filter.as_ref(),
+                        0.0,
+                        None,
+                    )?;
+                } else if *kind == StrokeKind::Outer {
+                    text::render_outer_stroke(
+                        None,
+                        Some(self.canvas),
+                        shape,
+                        stroke_paragraphs,
+                        None,
+                        blur_filter.as_ref(),
+                        0.0,
+                        None,
+                    )?;
+                } else {
+                    text::render_with_bounds_outset_overlay_emoji(
+                        self.canvas,
+                        shape,
+                        stroke_paragraphs,
+                        None,
+                        blur_filter.as_ref(),
+                        shadow_stroke_outset,
+                        None,
+                        None,
+                    )?;
                 }
-
-                self.canvas.restore();
             }
+
+            self.canvas.restore();
         }
 
         text::render_overlay_emoji(
@@ -428,6 +468,9 @@ struct TreeOpts<'a> {
     root_fills: &'a [Fill],
     /// Nearest group's fills, painted by fill-less leaves (GPU `nested_fills`).
     inherited_fills: &'a [Fill],
+    /// Set inside a container's drop-shadow pass: the spread to grow every
+    /// shape by.
+    silhouette: Option<f32>,
 }
 
 impl<'a> TreeOpts<'a> {
@@ -448,6 +491,7 @@ impl<'a> TreeOpts<'a> {
             skip: self.skip,
             root_fills: self.root_fills,
             inherited_fills,
+            silhouette: self.silhouette,
         }
     }
 }
@@ -475,10 +519,9 @@ pub(super) fn render_tree_pdf(
     canvas: &Canvas,
     id: &Uuid,
     tree: ShapesPoolRef,
-    scale: f32,
     page: skia::Rect,
 ) -> Result<()> {
-    render_tree_dispatch(shared, canvas, id, tree, scale, page, true)
+    render_tree_dispatch(shared, canvas, id, tree, 1.0, page, true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +545,7 @@ fn render_tree_dispatch(
         skip: None,
         root_fills: &root_fills,
         inherited_fills: &root_fills,
+        silhouette: None,
     };
     render_tree_inner(shared, canvas, id, tree, scale, &opts)
 }
@@ -527,6 +571,10 @@ fn render_tree_inner(
     if element.hidden {
         return Ok(());
     }
+    let silhouette = opts
+        .silhouette
+        .map(|spread| silhouette_shape(element, spread));
+    let element: &Shape = silhouette.as_deref().unwrap_or(element);
 
     // Background blur samples already-drawn content behind the shape, so it must
     // run before the shape (and its subtree) paints. SVGRaw is excluded,
@@ -563,7 +611,7 @@ fn render_tree_inner(
             } else {
                 element.fills.as_slice()
             };
-            render_leaf(shared, canvas, element, fills, scale)?;
+            render_leaf(shared, canvas, element, fills, scale, opts.silhouette)?;
         }
     }
 
@@ -698,6 +746,7 @@ fn render_background_blur_image(
             skip: Some(&shape.id),
             root_fills: opts.root_fills,
             inherited_fills: opts.root_fills,
+            silhouette: None,
         };
         render_tree_inner(shared, oc, opts.root, tree, scale, &sub)?;
     }
@@ -823,34 +872,22 @@ fn render_group(
     let child_opts = opts.for_children_of(element);
 
     if masked {
-        // Mirror the GPU mask: render all children (including the mask shape)
-        // as content, then re-draw the mask silhouette (the group's first child)
-        // with DstIn to clip everything to it.
-        let paint = Paint::default();
-        let subtree_bounds = element.extrect(tree, scale);
-        canvas.save_layer(
-            &skia::canvas::SaveLayerRec::default()
-                .bounds(&subtree_bounds)
-                .paint(&paint),
-        );
-
-        for child_id in &children {
-            render_tree_inner(shared, canvas, child_id, tree, scale, &child_opts)?;
-        }
-
-        if let Some(mask_id) = element.mask_id() {
-            let mut mask_paint = Paint::default();
-            mask_paint.set_blend_mode(skia::BlendMode::DstIn);
+        // Inner shadows filter the masked pixels, so they follow the mask's
+        // outline. The canvas matrix already carries `scale`.
+        let inner_shadows = element.masked_group_inner_shadow_filter();
+        if let Some(filter) = &inner_shadows {
+            let mut paint = Paint::default();
+            paint.set_image_filter(filter.clone());
             canvas.save_layer(
                 &skia::canvas::SaveLayerRec::default()
-                    .bounds(&subtree_bounds)
-                    .paint(&mask_paint),
+                    .bounds(&element.extrect(tree, scale))
+                    .paint(&paint),
             );
-            render_tree_inner(shared, canvas, mask_id, tree, scale, &child_opts)?;
-            canvas.restore(); // mask layer
         }
-
-        canvas.restore(); // composition layer
+        render_masked_children(shared, canvas, element, &children, tree, scale, &child_opts)?;
+        if inner_shadows.is_some() {
+            canvas.restore(); // inner shadow layer
+        }
     } else {
         for child_id in &children {
             render_tree_inner(shared, canvas, child_id, tree, scale, &child_opts)?;
@@ -861,6 +898,42 @@ fn render_group(
         canvas.restore(); // opacity/blend layer
     }
     canvas.restore();
+    Ok(())
+}
+
+fn render_masked_children(
+    shared: &mut RenderResources,
+    canvas: &Canvas,
+    element: &Shape,
+    children: &[Uuid],
+    tree: ShapesPoolRef,
+    scale: f32,
+    child_opts: &TreeOpts,
+) -> Result<()> {
+    let subtree_bounds = element.extrect(tree, scale);
+    canvas.save_layer(
+        &skia::canvas::SaveLayerRec::default()
+            .bounds(&subtree_bounds)
+            .paint(&Paint::default()),
+    );
+
+    for child_id in children {
+        render_tree_inner(shared, canvas, child_id, tree, scale, child_opts)?;
+    }
+
+    if let Some(mask_id) = element.mask_id() {
+        let mut mask_paint = Paint::default();
+        mask_paint.set_blend_mode(skia::BlendMode::DstIn);
+        canvas.save_layer(
+            &skia::canvas::SaveLayerRec::default()
+                .bounds(&subtree_bounds)
+                .paint(&mask_paint),
+        );
+        render_tree_inner(shared, canvas, &mask_id, tree, scale, child_opts)?;
+        canvas.restore(); // mask layer
+    }
+
+    canvas.restore(); // composition layer
     Ok(())
 }
 
@@ -930,6 +1003,9 @@ fn render_frame(
         canvas.save();
         canvas.concat(&matrix);
         let mut renderer = VectorRenderer::new(canvas, shared, scale, true);
+        // The opacity/blend layer above carries the frame's layer blur.
+        renderer.blur_in_layer = needs_layer;
+        renderer.silhouette = opts.silhouette;
         renderer.draw_fills(element, &element.fills)?;
         renderer.draw_fill_inner_shadows(element)?;
         canvas.restore();
@@ -973,8 +1049,15 @@ fn render_container_drop_shadows(
     opts: &TreeOpts,
 ) -> Result<()> {
     let subtree_bounds = element.extrect(tree, scale);
+    let matrix = element.centered_transform();
+    canvas.save();
+    clip_out_drop_shadow_underneath(canvas, element, &matrix);
     for shadow in element.drop_shadows_visible() {
-        let Some(filter) = shadow.get_drop_shadow_filter() else {
+        // The offset is local to the container, like the GPU frame shadow.
+        let mut shadow = *shadow;
+        let offset = matrix.map_vector(shadow.offset);
+        shadow.offset = (offset.x, offset.y);
+        let Some(filter) = shadow.get_drop_shadow_blur_filter() else {
             continue;
         };
         let mut paint = Paint::default();
@@ -985,20 +1068,93 @@ fn render_container_drop_shadows(
                 .paint(&paint),
         );
 
-        if draw_fills && !element.fills.is_empty() {
+        // Spread grows every silhouette shape instead of dilating the layer.
+        let spread = opts.silhouette.unwrap_or(0.0) + shadow.spread.max(0.0);
+        if draw_fills && element.has_only_image_fills() {
+            canvas.save();
+            canvas.concat(&matrix);
+            draw_image_silhouette(shared, canvas, element, &element.fills, spread)?;
+            canvas.restore();
+        } else if draw_fills && !element.fills.is_empty() {
+            let mut background = Cow::Borrowed(element);
+            if spread > 0.0 {
+                background.to_mut().selrect.outset((spread, spread));
+            }
+            canvas.save();
+            canvas.concat(&matrix);
             let mut renderer = VectorRenderer::new(canvas, shared, scale, true);
-            renderer.draw_fills(element, &element.fills)?;
+            renderer.draw_fills(&background, &[Fill::Solid(SolidColor(skia::Color::BLACK))])?;
+            canvas.restore();
         }
 
         let children = children_paint_order(tree, element);
-        let child_opts = opts.for_children_of(element);
-        for child_id in &children {
-            render_tree_inner(shared, canvas, child_id, tree, scale, &child_opts)?;
+        let child_opts = TreeOpts {
+            silhouette: Some(spread),
+            ..opts.for_children_of(element)
+        };
+        if element.is_masked_group() {
+            render_masked_children(shared, canvas, element, &children, tree, scale, &child_opts)?;
+        } else {
+            for child_id in &children {
+                render_tree_inner(shared, canvas, child_id, tree, scale, &child_opts)?;
+            }
         }
 
         canvas.restore();
     }
+    canvas.restore();
     Ok(())
+}
+
+/// Like CSS `box-shadow`, a drop shadow never shows under its shape.
+/// `local_to_canvas` maps shape-local space to the current canvas space.
+fn clip_out_drop_shadow_underneath(canvas: &Canvas, shape: &Shape, local_to_canvas: &Matrix) {
+    if shape.clears_drop_shadow_underneath() {
+        let path = RenderState::drop_shadow_clear_path(shape).make_transform(local_to_canvas);
+        canvas.clip_path(&path, skia::ClipOp::Difference, true);
+    }
+}
+
+/// `shape` grown by a drop-shadow `spread` for its silhouette, through its own
+/// strokes and joins (as the GPU does for paths). Empty frames and containers
+/// have no outline of their own to grow.
+fn spread_shape(shape: &Shape, spread: f32) -> Cow<'_, Shape> {
+    let outline = match shape.shape_type {
+        Type::Group(_) | Type::SVGRaw(_) => false,
+        Type::Frame(_) => !shape.fills.is_empty() || !shape.strokes.is_empty(),
+        _ => true,
+    };
+    if spread <= 0.0 || !outline {
+        return Cow::Borrowed(shape);
+    }
+    let mut shape = shape.clone();
+    shape.apply_shadow_spread(spread);
+    Cow::Owned(shape)
+}
+
+/// `shape` as drawn in a container's drop-shadow pass: grown by `spread` and
+/// solid black, since fill and stroke opacity don't affect the shadow (GPU).
+/// Image-only fills stay (export draws images opaque) and grow in
+/// `draw_image_silhouette` instead.
+fn silhouette_shape(shape: &Shape, spread: f32) -> Cow<'_, Shape> {
+    let image_silhouette = shape.has_only_image_fills();
+    let mut shape = if image_silhouette {
+        Cow::Borrowed(shape)
+    } else {
+        spread_shape(shape, spread)
+    };
+    if shape.has_fills() || !shape.strokes.is_empty() {
+        let black = Fill::Solid(SolidColor(skia::Color::BLACK));
+        let shape = shape.to_mut();
+        if shape.has_fills() && !image_silhouette {
+            shape.clear_fills();
+            shape.add_fill(black.clone());
+        }
+        for stroke in shape.strokes.iter_mut() {
+            stroke.fill = black.clone();
+        }
+    }
+    shape
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,6 +1167,7 @@ fn render_leaf(
     element: &Shape,
     fills: &[Fill],
     scale: f32,
+    silhouette: Option<f32>,
 ) -> Result<()> {
     let needs_layer = element.needs_layer();
 
@@ -1039,6 +1196,8 @@ fn render_leaf(
     } else {
         false
     };
+    renderer.blur_in_layer = blur_layer;
+    renderer.silhouette = silhouette;
 
     renderer.draw_drop_shadows(element)?;
     render_leaf_content(&mut renderer, element, fills)?;
@@ -1095,6 +1254,111 @@ pub(super) fn render_leaf_content<R: ShapeRenderer + ?Sized>(
 // ---------------------------------------------------------------------------
 // Private helpers (canvas-only)
 // ---------------------------------------------------------------------------
+
+/// Image spread mask resolution on canvases without pixels (PDF): the PDF
+/// raster DPI in points. Every mask is capped to `MAX_SPREAD_MASK_SIZE` pixels
+/// per side.
+const VECTOR_SPREAD_MASK_PX_PER_UNIT: f32 = 300.0 / 72.0;
+const MAX_SPREAD_MASK_SIZE: f32 = 4096.0;
+
+/// Raster canvases get the mask at their own device resolution, which is all
+/// the output can show.
+fn spread_mask_px_per_unit(canvas: &Canvas) -> f32 {
+    if canvas.image_info().color_type() == skia::ColorType::Unknown {
+        return VECTOR_SPREAD_MASK_PX_PER_UNIT;
+    }
+    let device_scale = canvas.local_to_device_as_3x3().max_scale();
+    if device_scale > 0.0 {
+        device_scale
+    } else {
+        VECTOR_SPREAD_MASK_PX_PER_UNIT
+    }
+}
+
+/// Image fills as a drop-shadow silhouette: their alpha, grown by `spread`
+/// with the square dilate the GPU uses. Skia's `dilate` runs as SkSL per pixel
+/// on CPU canvases, so the mask grows by stamping instead.
+fn draw_image_silhouette(
+    shared: &mut RenderResources,
+    canvas: &Canvas,
+    shape: &Shape,
+    fills: &[Fill],
+    spread: f32,
+) -> Result<()> {
+    if spread <= 0.0 {
+        return draw_image_fills(shared, canvas, shape, fills);
+    }
+
+    let mut bounds = shape.selrect;
+    bounds.outset((spread, spread));
+    let px_per_unit = spread_mask_px_per_unit(canvas)
+        .min(MAX_SPREAD_MASK_SIZE / bounds.width().max(bounds.height()));
+    let width = (bounds.width() * px_per_unit).ceil() as i32;
+    let height = (bounds.height() * px_per_unit).ceil() as i32;
+    if width <= 0 || height <= 0 {
+        return Ok(());
+    }
+
+    let info = skia::ImageInfo::new_a8((width, height));
+    let Some(mut surface) = skia::surfaces::raster(&info, None, None) else {
+        return Ok(());
+    };
+    {
+        let mask = surface.canvas();
+        mask.clear(skia::Color::TRANSPARENT);
+        mask.scale((px_per_unit, px_per_unit));
+        mask.translate((-bounds.left, -bounds.top));
+        draw_image_fills(shared, mask, shape, fills)?;
+    }
+
+    // Square dilate: stamp the mask over itself at ±1, ±2, ±4… px per axis.
+    // No step goes past one beyond the reach so far, so the union has no gaps.
+    let radius = (spread * px_per_unit).round() as i32;
+    surface.canvas().reset_matrix();
+    for (dx, dy) in [(1, 0), (0, 1)] {
+        let mut reach = 0;
+        while reach < radius {
+            let step = (reach + 1).min(radius - reach);
+            let snapshot = surface.image_snapshot();
+            for sign in [-1, 1] {
+                let offset = ((sign * step * dx) as f32, (sign * step * dy) as f32);
+                surface.canvas().draw_image(&snapshot, offset, None);
+            }
+            reach += step;
+        }
+    }
+    let image = surface.image_snapshot();
+    let dest = skia::Rect::from_xywh(
+        bounds.left,
+        bounds.top,
+        width as f32 / px_per_unit,
+        height as f32 / px_per_unit,
+    );
+    let mut paint = Paint::default();
+    paint.set_color(skia::Color::BLACK);
+    canvas.draw_image_rect_with_sampling_options(
+        &image,
+        None,
+        dest,
+        skia::SamplingOptions::new(skia::FilterMode::Linear, skia::MipmapMode::None),
+        &paint,
+    );
+    Ok(())
+}
+
+fn draw_image_fills(
+    shared: &mut RenderResources,
+    canvas: &Canvas,
+    shape: &Shape,
+    fills: &[Fill],
+) -> Result<()> {
+    for fill in fills.iter().rev() {
+        if let Fill::Image(image_fill) = fill {
+            draw_image_fill(shared, canvas, shape, image_fill, None)?;
+        }
+    }
+    Ok(())
+}
 
 fn draw_image_fill(
     shared: &mut RenderResources,

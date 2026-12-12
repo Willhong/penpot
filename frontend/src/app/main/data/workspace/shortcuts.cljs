@@ -19,6 +19,7 @@
    [app.main.data.workspace.comments :as dwcm]
    [app.main.data.workspace.drawing :as dwd]
    [app.main.data.workspace.drawing.common :as dwdc]
+   [app.main.data.workspace.history :as dwh]
    [app.main.data.workspace.layers :as dwly]
    [app.main.data.workspace.libraries :as dwl]
    [app.main.data.workspace.shape-layout :as dwsl]
@@ -57,6 +58,14 @@
       (.preventDefault event)
       (st/emit! (toggle-layout-flag :display-guides)))))
 
+(defn- escape
+  "Leave the scale content mode when it is active, keeping the
+  selection; otherwise clear the current drawing and selection."
+  []
+  (if (contains? (deref refs/workspace-layout) :scale-text)
+    (st/emit! :interrupt (dw/remove-layout-flag :scale-text))
+    (st/emit! :interrupt (dwdc/clear-drawing) (dw/deselect-all true))))
+
 (defn- emit-when-no-readonly
   [& events]
   (let [can-edit?  (:can-edit (deref refs/permissions))
@@ -94,6 +103,7 @@
                           :command (ds/c-mod "c")
                           :subsections [:edit]
                           :section [:workspace]
+                          :customizable false
                           :fn #(st/emit! (dw/copy-selected))}
 
    :copy-link            {:tooltip (ds/shift (ds/alt "C"))
@@ -126,7 +136,19 @@
                           :command (ds/c-mod "shift+v")
                           :subsections [:edit]
                           :section [:workspace]
-                          :fn #(emit-when-no-readonly (dw/paste-from-clipboard {:replace? true}))}
+                          :fn #(emit-when-no-readonly (dw/paste-from-clipboard {:replace? true :without-formatting true}))}
+
+   ;; Binds no key (empty command): the v3 text editor handles it while editing,
+   ;; and on the canvas :paste-replace pastes text without formatting.
+   :paste-without-formatting {:tooltip (ds/meta (ds/shift "V"))
+                              :label (fn [] (tr "shortcuts.paste-without-formatting"))
+                              :disabled true
+                              :command ""
+                              :show-command (ds/c-mod "shift+v")
+                              :subsections [:edit]
+                              :section [:workspace]
+                              :customizable false
+                              :fn (constantly nil)}
 
    :copy-props           {:tooltip (ds/meta (ds/alt "c"))
                           :label (fn [] (tr "shortcuts.copy-props"))
@@ -178,7 +200,8 @@
                           :command "escape"
                           :subsections [:edit]
                           :section [:workspace]
-                          :fn #(st/emit! :interrupt (dwdc/clear-drawing) (dw/deselect-all true))}
+                          :customizable false
+                          :fn escape}
 
    :find             {:tooltip (ds/meta "F") :command (ds/c-mod "f") :subsections [:edit]
                       :label (fn [] (tr "shortcuts.find"))
@@ -323,19 +346,19 @@
                           :subsections [:modify-layers]
                           :fn #(emit-when-no-readonly (dwt/move-selected :down false))}
 
-   :move-unit-left       {:tooltip ds/right-arrow
+   :move-unit-left       {:tooltip ds/left-arrow
                           :label (fn [] (tr "shortcuts.move-unit-left"))
-                          :command ["right" "alt+right"]
-                          :subsections [:modify-layers]
-                          :section [:workspace]
-                          :fn #(emit-when-no-readonly (dwt/move-selected :right false))}
-
-   :move-unit-right      {:tooltip ds/left-arrow
-                          :label (fn [] (tr "shortcuts.move-unit-right"))
                           :command ["left" "alt+left"]
+                          :subsections [:modify-layers]
+                          :section [:workspace]
+                          :fn #(emit-when-no-readonly (dwt/move-selected :left false))}
+
+   :move-unit-right      {:tooltip ds/right-arrow
+                          :label (fn [] (tr "shortcuts.move-unit-right"))
+                          :command ["right" "alt+right"]
                           :section [:workspace]
                           :subsections [:modify-layers]
-                          :fn #(emit-when-no-readonly (dwt/move-selected :left false))}
+                          :fn #(emit-when-no-readonly (dwt/move-selected :right false))}
 
    :artboard-selection   {:tooltip (ds/meta (ds/alt "G"))
                           :label (fn [] (tr "shortcuts.artboard-selection"))
@@ -567,8 +590,7 @@
 
    :toggle-guides        {:tooltip (ds/meta "'")
                           :label (fn [] (tr "shortcuts.toggle-guides"))
-                          ;;https://github.com/ccampbell/mousetrap/issues/85
-                          :command [(ds/c-mod "'") (ds/c-mod "219")]
+                          :command (ds/c-mod "'")
                           :show-command (ds/c-mod "'")
                           :subsections [:main-menu]
                           :section [:workspace]
@@ -619,8 +641,7 @@
 
    :toggle-snap-guides      {:tooltip (ds/meta-shift "'")
                              :label (fn [] (tr "shortcuts.toggle-snap-guides"))
-                             ;;https://github.com/ccampbell/mousetrap/issues/85
-                             :command [(ds/c-mod "shift+'") (ds/c-mod "shift+219")]
+                             :command (ds/c-mod "shift+'")
                              :show-command (ds/c-mod "shift+'")
                              :subsections [:main-menu]
                              :section [:workspace]
@@ -655,7 +676,8 @@
                           :subsections [:panels]
                           :section [:workspace]
                           :fn #(emit-when-no-readonly
-                                (dw/toggle-layout-flag :document-history))}
+                                (-> (dwh/initialize-history)
+                                    (vary-meta assoc ::ev/origin "workspace:shortcuts")))}
 
    :toggle-colorpalette  {:tooltip (ds/alt "P")
                           :label (fn [] (tr "shortcuts.toggle-colorpalette"))
@@ -716,7 +738,7 @@
 
    :zoom-selected        {:tooltip (ds/shift "2")
                           :label (fn [] (tr "shortcuts.zoom-selected"))
-                          :command ["shift+2" "shift+num2" "@" "\""]
+                          :command ["shift+2" "shift+num2"]
                           :subsections [:zoom-workspace]
                           :section [:workspace]
                           :fn #(st/emit! dw/zoom-to-selected-shape)}
@@ -844,64 +866,57 @@
                           :command (ds/c-mod "alt+enter")
                           :fn #(emit-when-no-readonly (dp/open-preview-selected))}})
 
+;; Number keys used to set the opacity of the selection, and were easy to
+;; press by accident (https://github.com/penpot/penpot/issues/13303). The
+;; shortcuts stay, with no default key: users assign one in Settings.
 (def opacity-shortcuts
   {:opacity-0 {:label (fn [] (tr "shortcuts.opacity-0"))
-               :tooltip "0"
-               :command ["0" "num0"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 0))}
    :opacity-1 {:label (fn [] (tr "shortcuts.opacity-1"))
-               :tooltip "1"
-               :command ["1" "num1"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 1))}
    :opacity-2 {:label (fn [] (tr "shortcuts.opacity-2"))
-               :tooltip "2"
-               :command ["2" "num2"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 2))}
    :opacity-3 {:label (fn [] (tr "shortcuts.opacity-3"))
-               :tooltip "3"
-               :command ["3" "num3"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 3))}
    :opacity-4 {:label (fn [] (tr "shortcuts.opacity-4"))
-               :tooltip "4"
-               :command ["4" "num4"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 4))}
    :opacity-5 {:label (fn [] (tr "shortcuts.opacity-5"))
-               :tooltip "5"
-               :command ["5" "num5"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 5))}
    :opacity-6 {:label (fn [] (tr "shortcuts.opacity-6"))
-               :tooltip "6"
-               :command ["6" "num6"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 6))}
    :opacity-7 {:label (fn [] (tr "shortcuts.opacity-7"))
-               :tooltip "7"
-               :command ["7" "num7"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 7))}
    :opacity-8 {:label (fn [] (tr "shortcuts.opacity-8"))
-               :tooltip "8"
-               :command ["8" "num8"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 8))}
    :opacity-9 {:label (fn [] (tr "shortcuts.opacity-9"))
-               :tooltip "9"
-               :command ["9" "num9"]
+               :command ""
                :section [:workspace]
                :subsections [:modify-layers]
                :fn #(emit-when-no-readonly (dwly/pressed-opacity 9))}})

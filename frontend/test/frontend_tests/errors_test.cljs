@@ -7,6 +7,7 @@
 (ns frontend-tests.errors-test
   (:require
    [app.main.errors :as errors]
+   [app.util.globals :as g]
    [cljs.test :as t :include-macros true]))
 
 (defn- make-error
@@ -40,6 +41,43 @@
     (let [cause (make-error "Error" "some error"
                             :stack "Error: some error\n    at https://app.posthog.com/static/array.js:1:1")]
       (t/is (true? (errors/is-ignorable-exception? cause))))))
+
+(t/deftest test-ignorable-inkeep-readonly-error
+  (let [cause (make-error "TypeError" "Attempted to assign to readonly property."
+                          :stack (str "insertBefore@https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:519059\n"
+                                      "@https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:572617"))]
+    (t/is (true? (errors/is-ignorable-exception? cause)))))
+
+(t/deftest test-inkeep-other-errors-are-not-ignored
+  (let [cause (make-error "TypeError" "Some other error"
+                          :stack "insertBefore@https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:519059")]
+    (t/is (false? (errors/is-ignorable-exception? cause)))))
+
+(t/deftest test-application-readonly-error-is-not-ignored
+  (let [cause (make-error "TypeError" "Attempted to assign to readonly property."
+                          :stack (str "insertBefore@https://design.penpot.app/js/main.js:1:2\n"
+                                      "@https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:572617"))]
+    (t/is (false? (errors/is-ignorable-exception? cause)))))
+
+(t/deftest test-unrelated-inkeep-frame-is-not-ignored
+  (let [cause (make-error "TypeError" "Attempted to assign to readonly property."
+                          :stack "other@https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:519059")]
+    (t/is (false? (errors/is-ignorable-exception? cause)))))
+
+(t/deftest test-ignorable-inkeep-readonly-error-chrome
+  (let [cause (make-error "TypeError"
+                          "Cannot assign to read only property 'constructor' of object '[object Object]'"
+                          :stack (str "TypeError: Cannot assign to read only property 'constructor' of object '[object Object]'\n"
+                                      "    at Object.insertBefore (https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:519062)\n"
+                                      "    at https://unpkg.com/@inkeep/cxkit-js@0.5.119/dist/embed.js:70:572605"))]
+    (t/is (true? (errors/is-ignorable-exception? cause)))))
+
+(t/deftest test-application-readonly-constructor-error-is-not-ignored
+  (let [cause (make-error "TypeError"
+                          "Cannot assign to read only property 'constructor' of object '[object Object]'"
+                          :stack (str "TypeError: Cannot assign to read only property 'constructor' of object '[object Object]'\n"
+                                      "    at Object.insertBefore (https://design.penpot.app/js/main.js:1:2)"))]
+    (t/is (false? (errors/is-ignorable-exception? cause)))))
 
 (t/deftest test-ignorable-debug-evaluate
   (t/testing "Debug-evaluate side-effect errors are ignorable"
@@ -148,3 +186,33 @@
     ;; V8 gives native rejections such as a failed fetch no frames at all.
     (let [cause (make-error "TypeError" "Failed to fetch" :stack "TypeError: Failed to fetch")]
       (t/is (false? (errors/is-ignorable-exception? cause))))))
+
+;; ---------------------------------------------------------------------------
+;; network-failure->error tests
+;; ---------------------------------------------------------------------------
+
+(defn- with-online
+  "Call `f` while `navigator.onLine` reads `online?`."
+  [online? f]
+  (js/Object.defineProperty g/navigator "onLine"
+                            #js {:value online? :configurable true})
+  (try
+    (f)
+    (finally
+      (js-delete g/navigator "onLine"))))
+
+(t/deftest test-network-failure-becomes-environment-error
+  (t/testing "A raw fetch failure is wrapped as an environment error"
+    (let [cause (make-error "TypeError" "Failed to fetch")
+          error (errors/network-failure->error cause)]
+      (t/is (true? (errors/environment-error? error)))
+      (t/is (= "Failed to fetch" (ex-message error)))
+      (t/is (identical? cause (ex-cause error))))))
+
+(t/deftest test-network-failure-type-follows-connection
+  (let [cause (make-error "TypeError" "Failed to fetch")
+        type  #(:type (ex-data (errors/network-failure->error cause)))]
+    (t/testing "Offline browsers report :offline"
+      (t/is (= :offline (with-online false type))))
+    (t/testing "Online browsers report :network"
+      (t/is (= :network (with-online true type))))))

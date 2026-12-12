@@ -136,7 +136,7 @@
           accepted-team-id (if organization-id
                              ;; Insert the invited member to the organization
                              (when (contains? cf/flags :admin-console)
-                               (teams/initialize-user-in-organization cfg id-member organization-id member-email))
+                               (teams/initialize-user-in-organization cfg id-member organization-id member-email role))
                              ;; Insert the invited member to the team
                              (do (teams/add-profile-to-team! cfg params {::db/on-conflict-do-nothing? true})
                                  team-id))]
@@ -295,28 +295,42 @@
                                                     (assoc :profile-email (:email profile))
                                                     (audit/clean-props)))))))
 
-            (let [accepted-team-id (accept-invitation cfg claims invitation profile)]
+            (let [;; A Viewer of the organization joins its teams as
+                  ;; viewer, even from an invitation made before (for
+                  ;; instance, before the team joined the organization).
+                  invitation       (cond-> invitation
+                                     (and team-id
+                                          (:organization-id membership)
+                                          (contains? (nitrate/get-team-organization-viewer-ids-strict cfg team-id)
+                                                     (:id profile)))
+                                     (assoc :role "viewer"))
+                  accepted-team-id (accept-invitation cfg claims invitation profile)]
               ;; NOTE: the browser used to re-submit a copy of this event from
               ;; the `:organization-invitation-audit` payload of this response,
               ;; which wrote two rows per acceptance with two prop vocabularies
               ;; for the same name, and tied the record to the browser finishing
               ;; the flow. Everything the copy carried is computed above.
               (when organization-id-on-add
-                (audit/submit cfg (-> (audit/event-from-rpc-params params)
-                                      (assoc :name "accept-organization-invitation")
-                                      (assoc :props
-                                             (-> props
-                                                 (assoc :organization-id organization-id-on-add)
-                                                 (assoc :invited-by (:created-by invitation))
-                                                 (assoc :profile-id (:id profile))
-                                                 (assoc :profile-email (:email profile))
-                                                 (assoc :organization-member-add-source
-                                                        organization-add-source)
-                                                 (assoc :belongs-to-team-on-add
-                                                        (boolean team-id))
-                                                 (assoc :organization-member-count-before
-                                                        organization-member-count-before)
-                                                 (audit/clean-props))))))
+                (let [org-props (-> props
+                                    (assoc :organization-id organization-id-on-add
+                                           :invited-by (:created-by invitation)
+                                           :profile-id (:id profile)
+                                           :profile-email (:email profile)
+                                           :organization-member-add-source
+                                           organization-add-source
+                                           :belongs-to-team-on-add
+                                           (boolean team-id)
+                                           :organization-member-count-before
+                                           organization-member-count-before)
+                                    (audit/clean-props))]
+                  (audit/submit cfg (-> (audit/event-from-rpc-params params)
+                                        (assoc :name "accept-organization-invitation"
+                                               :props org-props)))
+                  (when-let [created-by (:created-by invitation)]
+                    (audit/submit cfg (-> (audit/event-from-rpc-params params)
+                                          (assoc :profile-id created-by
+                                                 :name "accept-organization-invitation-from"
+                                                 :props org-props))))))
 
               (cond-> (assoc claims
                              :state :created

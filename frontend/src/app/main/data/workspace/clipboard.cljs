@@ -20,6 +20,7 @@
    [app.common.logic.libraries :as cll]
    [app.common.logic.shapes :as cls]
    [app.common.schema :as sm]
+   [app.common.svg :as csvg]
    [app.common.transit :as t]
    [app.common.types.component :as ctk]
    [app.common.types.container :as ctn]
@@ -33,6 +34,7 @@
    [app.common.uuid :as uuid]
    [app.config :as cf]
    [app.main.data.changes :as dch]
+   [app.main.data.clipboard :as dclp]
    [app.main.data.event :as ev]
    [app.main.data.exports.assets :as de]
    [app.main.data.exports.wasm :as wasm.exports]
@@ -48,26 +50,57 @@
    [app.main.data.workspace.wasm-text :as dwwt]
    [app.main.errors]
    [app.main.features :as features]
-   [app.main.refs :as refs]
    [app.main.repo :as rp]
    [app.main.router :as rt]
-   [app.main.store :as st]
    [app.main.streams :as ms]
    [app.render-wasm.text-paste :as text-paste]
    [app.util.clipboard :as clipboard]
    [app.util.code-gen.markup-svg :as svg]
+   [app.util.code-gen.markup-svg-wasm :as svg.wasm]
    [app.util.code-gen.style-css :as css]
    [app.util.globals :as ug]
    [app.util.http :as http]
    [app.util.i18n :as i18n :refer [tr]]
    [app.util.text.clipboard :as text-clipboard]
-   [app.util.text.content :as tc]
    [app.util.webapi :as wapi]
    [beicon.v2.core :as rx]
    [clojure.set :as set]
    [cuerdas.core :as str]
    [potok.v2.core :as ptk]
    [promesa.core :as p]))
+
+(defn- advance-copy
+  "Advance the refs of the copy and its children. The head becomes a root
+   copy, which cannot carry a swap slot, so only the head loses the inherited
+   slots. Nested sub-heads keep them so they still pair with the children of
+   the new near main."
+  [file libraries page objects shape]
+  (if (and (ctk/instance-head? shape) (not (ctk/main-instance? shape)))
+    (reduce-kv (fn [objects id refs]
+                 (update objects id merge refs))
+               objects
+               (ctf/get-advanced-refs file (ctn/make-container page :page) libraries (:id shape)
+                                      (ctn/get-nesting-level-delta (:objects page) shape uuid/zero)
+                                      shape))
+    objects))
+
+(defn advance-copies
+  "When copying an instance that is nested inside another one, we need to
+   advance the shape refs to one or more levels of remote mains."
+  [file libraries page selected data]
+  (let [heads (mapcat #(ctn/get-child-heads (:objects data) %) selected)]
+    (update data :objects
+            #(reduce (partial advance-copy file libraries page)
+                     %
+                     heads))))
+
+(defn- write-text
+  "Write `text` to the clipboard. The stream emits only the error toast,
+  when the write fails: the stream form of `dclp/copy-text`."
+  [text]
+  (->> (rx/from (clipboard/to-clipboard text))
+       (rx/ignore)
+       (rx/catch #(rx/of (dclp/copy-error %)))))
 
 (defn copy-selected
   []
@@ -122,10 +155,8 @@
             (let [page-id (:current-page-id state)
                   data    (dsh/lookup-file-data state)
                   objects (-> (dsh/get-page data page-id)
-                              (get :objects))
-
-                  components (cfv/find-variant-components data objects (:id shape))]
-              (into {} (map (juxt :id :variant-properties) components))))
+                              (get :objects))]
+              (cfv/collect-variant-properties data objects shape)))
 
 
           ;; Collects all the items together and split images into a
@@ -141,7 +172,8 @@
               (some? images)
               (update :images into images)
 
-              (ctk/is-variant-container? item)
+              (or (ctk/is-variant-container? item)
+                  (ctk/is-variant-main? item))
               (update :variant-properties merge (collect-variants state item))))
 
           (maybe-translate [shape objects parent-frame-id]
@@ -150,53 +182,23 @@
               (let [frame (get objects parent-frame-id)]
                 (gsh/translate-to-frame shape frame))))
 
-          ;; When copying an instance that is nested inside another one, we need to
-          ;; advance the shape refs to one or more levels of remote mains.
-          (advance-copies [state selected data]
-            (let [file      (dsh/lookup-file state)
-                  libraries (:files state)
-                  ;; FIXME
-                  page      (dsh/lookup-page state)
-                  heads     (mapcat #(ctn/get-child-heads (:objects data) %) selected)]
-              (update data :objects
-                      #(reduce (partial advance-copy file libraries page)
-                               %
-                               heads))))
+          (advance-copies-from-state [state selected data]
+            (advance-copies (dsh/lookup-file state)
+                            (:files state)
+                            ;; FIXME
+                            (dsh/lookup-page state)
+                            selected
+                            data))
 
-          (advance-copy [file libraries page objects shape]
-            (if (and (ctk/instance-head? shape) (not (ctk/main-instance? shape)))
-              (let [level-delta (if (nil? (ctk/get-swap-slot shape))
-                                  (ctn/get-nesting-level-delta (:objects page) shape uuid/zero)
-                                  0)]
-                (if (pos? level-delta)
-                  (reduce (partial advance-shape file libraries page level-delta)
-                          objects
-                          (cfh/get-children-with-self objects (:id shape)))
-                  objects))
-              objects))
-
-          (advance-shape [file libraries page level-delta objects shape]
-            (let [new-shape-ref (ctf/advance-shape-ref file page libraries shape level-delta {:include-deleted? true})
-                  container     (ctn/make-container page :page)
-                  new-touched   (ctf/get-touched-from-ref-chain-until-target-ref container libraries shape new-shape-ref)]
-              (cond-> objects
-                (and (some? new-shape-ref) (not= new-shape-ref (:shape-ref shape)))
-                (-> (assoc-in [(:id shape) :shape-ref] new-shape-ref)
-                    (assoc-in [(:id shape) :touched] new-touched)))))
-
-          (on-copy-error [error]
-            (js/console.error "clipboard blocked:" error)
-            (rx/empty))]
+          (on-copy-error [cause]
+            (rx/of (dclp/copy-error cause)))]
 
     (ptk/reify ::copy-selected
       ptk/WatchEvent
       (watch [_ state _]
         (let [text (wapi/get-current-selected-text)]
           (if-not (str/empty? text)
-            (try
-              (clipboard/to-clipboard text)
-              (catch :default e
-                (on-copy-error e)))
+            (write-text text)
 
             (let [objects  (dsh/lookup-page-objects state)
                   selected (->> (dsh/lookup-selected state)
@@ -209,14 +211,18 @@
                   file     (dsh/lookup-file state file-id)
                   version  (get file :version)
 
-                  initial  {:type :copied-shapes
-                            :features features
-                            :version version
-                            :file-id file-id
-                            :team-id (:current-team-id state)
-                            :selected selected
-                            :objects {}
-                            :images #{}}
+                  geometry (dwtxt/copied-text-geometry state objects selected)
+
+                  initial  (cond-> {:type :copied-shapes
+                                    :features features
+                                    :version version
+                                    :file-id file-id
+                                    :team-id (:current-team-id state)
+                                    :selected selected
+                                    :objects {}
+                                    :images #{}}
+                             (some? geometry)
+                             (assoc :text-geometry geometry))
 
                   shapes   (->> (cfh/selected-with-children objects selected)
                                 (keep (d/getf objects)))]
@@ -235,13 +241,13 @@
                               (rx/merge-map (partial prepare-object objects frame-id))
                               (rx/reduce (partial collect-data state) initial)
                               (rx/map (partial sort-selected state))
-                              (rx/map (partial advance-copies state selected))
+                              (rx/map (partial advance-copies-from-state state selected))
                               (rx/map #(t/encode-str % {:type :json-verbose}))
                               (rx/map #(wapi/create-blob % "text/plain"))
                               (rx/subs! resolve reject))))]
                   (->> (rx/from (clipboard/to-clipboard-promise "text/plain" resolve-data-promise))
-                       (rx/catch on-copy-error)
-                       (rx/ignore)))
+                       (rx/ignore)
+                       (rx/catch on-copy-error)))
 
                 ;; FIXME: this is to support Firefox versions below 116 that don't support
                 ;; `ClipboardItem` after the version 116 is less common we could remove this.
@@ -250,11 +256,11 @@
                      (rx/merge-map (partial prepare-object objects frame-id))
                      (rx/reduce (partial collect-data state) initial)
                      (rx/map (partial sort-selected state))
-                     (rx/map (partial advance-copies state selected))
+                     (rx/map (partial advance-copies-from-state state selected))
                      (rx/map #(t/encode-str % {:type :json-verbose}))
-                     (rx/map clipboard/to-clipboard)
-                     (rx/catch on-copy-error)
-                     (rx/ignore))))))))))
+                     (rx/mapcat clipboard/to-clipboard)
+                     (rx/ignore)
+                     (rx/catch on-copy-error))))))))))
 
 (declare ^:private paste-transit-shapes)
 (declare ^:private paste-transit-props)
@@ -274,8 +280,17 @@
   #js {:decodeTransit t/decode-str
        :allowHTMLPaste (v3-html-paste? state)})
 
+(defn- html->text
+  "The words of clipboard `html`: those of the text copied in Penpot it carries,
+   else its visible text; nil when it has none."
+  [html]
+  (or (some-> (text-clipboard/html->payload html) :content txt/content->text)
+      (some-> (text-clipboard/html->fragment html) text-paste/fragment->text)))
+
 (defn- create-paste-from-blob
-  [in-viewport? replace?]
+  "Paste handler for a clipboard blob. With `without-formatting`, text is pasted
+   as a new text in the style new texts take."
+  [in-viewport? {:keys [replace? without-formatting]}]
   (fn [blob]
     (let [type (.-type blob)]
       (cond
@@ -285,6 +300,12 @@
 
         (some #(= type %) clipboard/image-types)
         (rx/of (paste-image blob))
+
+        (and (= type "text/html") without-formatting)
+        (->> (rx/from (.text blob))
+             (rx/mapcat #(if-let [text (html->text %)]
+                           (rx/of (paste-text text :without-formatting true))
+                           (rx/empty))))
 
         (= type "text/html")
         (->> (rx/from (.text blob))
@@ -309,7 +330,7 @@
 
         :else
         (->> (rx/from (.text blob))
-             (rx/map paste-text))))))
+             (rx/map #(paste-text % :without-formatting without-formatting)))))))
 
 (defn- on-clipboard-permission-error
   [cause]
@@ -330,15 +351,20 @@
        (some? (:shapes (get objects uuid/zero)))))
 
 (defn paste-from-clipboard
-  "Perform a `paste` operation using the Clipboard API."
+  "Paste from the Clipboard API. `replace?` swaps the selected shapes;
+   `without-formatting` gives pasted text the new-text style (v3 editor only)."
   ([] (paste-from-clipboard nil))
-  ([{:keys [replace?]}]
+  ([{:keys [replace? without-formatting]}]
    (ptk/reify ::paste-from-clipboard
      ptk/WatchEvent
      (watch [_ state _]
        (if (page-ready? (dsh/lookup-page-objects state))
          (->> (clipboard/from-navigator (clipboard-options state))
-              (rx/mapcat (create-paste-from-blob false (boolean replace?)))
+              (rx/mapcat (create-paste-from-blob
+                          false
+                          {:replace?           (boolean replace?)
+                           :without-formatting (and (boolean without-formatting)
+                                                    (features/active-feature? state "text-editor-wasm/v1"))}))
               (rx/take 1)
               (rx/catch on-clipboard-permission-error))
          (rx/empty))))))
@@ -359,7 +385,7 @@
         (if (or is-editing? (not (page-ready? objects)))
           (rx/empty)
           (->> (clipboard/from-synthetic-clipboard-event event (clipboard-options state))
-               (rx/mapcat (create-paste-from-blob in-viewport? false))))))))
+               (rx/mapcat (create-paste-from-blob in-viewport? nil))))))))
 
 (defn copy-selected-svg
   []
@@ -377,7 +403,10 @@
                  (gsh/translate-to-frame % (get objects parent-frame-id)))
 
             shapes          (mapv maybe-translate selected)
-            svg-formatted   (svg/generate-formatted-markup objects shapes)]
+            ;; With render-wasm active, never call classic SVG codegen.
+            svg-formatted   (if (features/active-feature? state "render-wasm/v1")
+                              (svg.wasm/get-formatted-svg-markup (mapv :id shapes))
+                              (svg/generate-formatted-markup objects shapes))]
         (-> (clipboard/to-clipboard-multi
              {"image/svg+xml" svg-formatted
               "text/plain"    svg-formatted})
@@ -387,30 +416,30 @@
 (defn copy-selected-css
   []
   (ptk/reify ::copy-selected-css
-    ptk/EffectEvent
-    (effect [_ state _]
+    ptk/WatchEvent
+    (watch [_ state _]
       (let [objects (dsh/lookup-page-objects state)
             selected (->> (dsh/lookup-selected state) (mapv (d/getf objects)))
             css (css/generate-style objects selected selected {:with-prelude? false})]
-        (clipboard/to-clipboard css)))))
+        (write-text css)))))
 
 (defn copy-selected-css-nested
   []
   (ptk/reify ::copy-selected-css-nested
-    ptk/EffectEvent
-    (effect [_ state _]
+    ptk/WatchEvent
+    (watch [_ state _]
       (let [objects (dsh/lookup-page-objects state)
             selected (->> (dsh/lookup-selected state)
                           (cfh/selected-with-children objects)
                           (mapv (d/getf objects)))
             css (css/generate-style objects selected selected {:with-prelude? false})]
-        (clipboard/to-clipboard css)))))
+        (write-text css)))))
 
 (defn copy-selected-text
   []
   (ptk/reify ::copy-selected-text
-    ptk/EffectEvent
-    (effect [_ state _]
+    ptk/WatchEvent
+    (watch [_ state _]
       (let [selected (dsh/lookup-selected state)
             objects  (dsh/lookup-page-objects state)
 
@@ -435,7 +464,7 @@
                       (-> shape :content txt/content->text))))
                  (str/join "\n"))]
 
-        (clipboard/to-clipboard text)))))
+        (write-text text)))))
 
 (defn copy-selected-props
   []
@@ -464,9 +493,8 @@
                          (rx/map #(assoc data :images %)))
                     (rx/of data))))
 
-              (on-copy-error [error]
-                (js/console.error "clipboard blocked:" error)
-                (rx/empty))]
+              (on-copy-error [cause]
+                (rx/of (dclp/copy-error cause)))]
 
         (let [selected (dsh/lookup-selected state)]
           (if (> (count selected) 1)
@@ -505,16 +533,16 @@
                                   (rx/subs! resolve reject))))]
 
                       (->> (rx/from (clipboard/to-clipboard-promise "text/plain" resolve-data-promise))
-                           (rx/catch on-copy-error)
-                           (rx/ignore)))
+                           (rx/ignore)
+                           (rx/catch on-copy-error)))
                     ;; FIXME: this is to support Firefox versions below 116 that don't support
                     ;; `ClipboardItem` after the version 116 is less common we could remove this.
                     ;; https://caniuse.com/?search=ClipboardItem
                     (->> (rx/of copy-data)
                          (rx/mapcat resolve-images)
-                         (rx/map #(clipboard/to-clipboard (t/encode-str % {:type :json-verbose})))
-                         (rx/catch on-copy-error)
-                         (rx/ignore))))))))))))
+                         (rx/mapcat #(clipboard/to-clipboard (t/encode-str % {:type :json-verbose})))
+                         (rx/ignore)
+                         (rx/catch on-copy-error))))))))))))
 
 (defn paste-selected-props
   []
@@ -584,6 +612,7 @@
    [:objects
     [:map-of ::sm/uuid :map]]
    [:images [:set :map]]
+   [:text-geometry {:optional true} [:map-of ::sm/uuid :map]]
    [:position {:optional true} ::gpt/point]])
 
 (def ^:private
@@ -905,7 +934,11 @@
     (ptk/reify ::paste-shapes
       ptk/WatchEvent
       (watch [it state _]
-        (let [file-id      (:current-file-id state)
+        (let [;; Clipboard data skips the file migrations: shapes copied
+              ;; from an older version can hold camelCase svg attrs that
+              ;; the closed schema rejects, which would cancel the paste.
+              pdata        (update pdata :objects d/update-vals csvg/normalize-shape)
+              file-id      (:current-file-id state)
               page-id      (:current-page-id state)
               page         (dsh/lookup-page state file-id page-id)
               page-objects (:objects page)]
@@ -1001,6 +1034,11 @@
                                  (pcb/update-shapes [parent-id]
                                                     #(ctl/add-children-to-cell % selected all-objects drop-cell)))
 
+                  ;; A hug parent cannot give room to a pasted fill shape
+                  changes      (pcb/update-shapes changes selected
+                                                  #(ctl/fix-child-sizing %2 {} %1)
+                                                  {:with-objects? true})
+
                   add-component-to-variant? (and
                                              ;; Any of the shapes is a head
                                              (some ctk/instance-head? orig-shapes)
@@ -1046,11 +1084,12 @@
                         (ev/event {::ev/name "add-component-to-variant"})))))
             (rx/empty)))))))
 
-(defn- as-content [text]
+(defn- as-content
+  [text attrs]
   (let [paragraphs (->> (str/lines text)
                         (map str/trim)
                         (mapv #(hash-map :type "paragraph"
-                                         :children [(merge (txt/get-default-text-attrs) {:text %})])))]
+                                         :children [(merge attrs {:text %})])))]
     ;; if text is composed only by line breaks paragraphs is an empty list and should be nil
     (when (d/not-empty? paragraphs)
       {:type "root"
@@ -1075,18 +1114,16 @@
   (ptk/reify ::paste-html-text
     ptk/WatchEvent
     (watch [_ state  _]
-      (let [[text content]
-            (if (v3-html-paste? state)
-              (if-let [payload (text-clipboard/html->payload html)]
-                (let [content (dwtxt/payload-content state payload)]
-                  [(txt/content->text content) content])
-                (when-let [fragment (some-> (text-clipboard/html->fragment html)
-                                            (text-clipboard/without-overrides))]
-                  [(text-paste/fragment->text fragment)
-                   (text-paste/fragment->content fragment (txt/get-default-text-attrs))]))
-              (let [style (deref refs/workspace-clipboard-style)
-                    root  (dwtxt/create-root-from-html html style (features/active-feature? @st/state "text-editor/v2-html-paste"))]
-                [(.-textContent root) (tc/dom->cljs root)]))]
+      (let [payload (when (v3-html-paste? state)
+                      (text-clipboard/html->payload html))
+            [text content]
+            (if (some? payload)
+              (let [content (dwtxt/payload-content state payload)]
+                [(txt/content->text content) content])
+              (when-let [fragment (some-> (text-clipboard/html->fragment html)
+                                          (text-clipboard/without-overrides))]
+                [(text-paste/fragment->text fragment)
+                 (text-paste/fragment->content fragment (txt/get-default-text-attrs))]))]
         (when (and (some? content) (types.text/valid-content? content))
           (let [id            (uuid/next)
                 width         (max 8 (min (* 7 (count text)) 700))
@@ -1109,17 +1146,23 @@
                     (dwsh/create-and-add-shape :text x y shape
                                                (when skip-edition? {:skip-edition? true})))
              (if skip-edition?
-               (rx/of (dwwt/resize-wasm-text-debounce id {:undo-group id
+               (rx/of (dwtxt/move-new-text-fills id payload)
+                      (dwwt/resize-wasm-text-debounce id {:undo-group id
                                                           :undo-id undo-id}))
                (rx/of (dwu/commit-undo-transaction undo-id))))))))))
 
 (defn- paste-text
-  [text]
+  "Paste `text` as a new text shape, in the default text style, or with
+   `without-formatting` in the style new texts take."
+  [text & {:keys [without-formatting]}]
   (dm/assert! (string? text))
   (ptk/reify ::paste-text
     ptk/WatchEvent
     (watch [_ state _]
       (let [id            (uuid/next)
+            attrs         (if without-formatting
+                            (dwtxt/get-new-text-attrs state)
+                            (txt/get-default-text-attrs))
             width         (max 8 (min (* 7 (count text)) 700))
             height        16
             {:keys [x y]} (calculate-paste-position state)
@@ -1133,7 +1176,7 @@
                    :width width
                    :height height
                    :grow-type (if (> (count text) 100) :auto-height :auto-width)
-                   :content (as-content text)}
+                   :content (as-content text attrs)}
             undo-id (js/Symbol)]
 
         (rx/concat
@@ -1170,11 +1213,23 @@
         (rx/of (dwm/upload-media-workspace params))))))
 
 (defn copy-link-to-clipboard
+  "Copy a link to the clipboard. When one or more boards are part of the
+  current selection, the link deep-links to those boards through their
+  ids (`board-id` route param), which are stable across renames and
+  reordering. Otherwise it falls back to the current location."
   []
   (ptk/reify ::copy-link-to-clipboard
     ptk/WatchEvent
-    (watch [_ _ _]
-      (clipboard/to-clipboard (rt/get-current-href)))))
+    (watch [_ state _]
+      (let [board-ids (dws/selected-board-ids (dsh/lookup-page-objects state)
+                                              (dsh/lookup-selected state))
+            link      (or (when (some? board-ids)
+                            (rt/resolve-uri (:router state)
+                                            (rt/lookup-name state)
+                                            (-> (rt/get-params state)
+                                                (assoc :board-id (mapv str board-ids)))))
+                          (rt/get-current-href))]
+        (write-text link)))))
 
 (defn copy-id-to-clipboard
   [id]
@@ -1183,7 +1238,8 @@
     (watch [_ _ _]
       (->> (rx/from (clipboard/to-clipboard id))
            (rx/map (fn [_]
-                     (ntf/info "The id has been copied to the clipboard")))))))
+                     (ntf/info (tr "workspace.clipboard.id-copied"))))
+           (rx/catch #(rx/of (dclp/copy-error %)))))))
 
 (defn copy-as-image
   []

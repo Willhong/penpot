@@ -18,14 +18,12 @@
    [app.main.ui.components.search-bar :refer [search-bar*]]
    [app.main.ui.context :as ctx]
    [app.main.ui.ds.buttons.icon-button :refer [icon-button*]]
-   [app.main.ui.ds.foundations.assets.icon :as i]
+   [app.main.ui.ds.foundations.assets.icon :as i :refer [icon*]]
    [app.main.ui.ds.utilities.swatch :refer [swatch*]]
-   [app.main.ui.icons :as deprecated-icon]
    [app.util.color :as uc]
    [app.util.dom :as dom]
    [app.util.i18n :refer [tr]]
    [app.util.keyboard :as kbd]
-   [app.util.object :as obj]
    [app.util.strings :refer [matches-search]]
    [okulary.core :as l]
    [rumext.v2 :as mf]))
@@ -111,7 +109,6 @@
         offset         (:offset @state 0)
         max-offset     (- (count filtered-colors)
                           visible)
-        container      (mf/use-ref nil)
         bullet-size  (cond
                        (<= size 64) "32"
                        (<= size 72) "28"
@@ -152,11 +149,6 @@
                (on-right-arrow-click event)
                (on-left-arrow-click event)))))]
 
-    (mf/with-layout-effect []
-      (let [dom   (mf/ref-val container)
-            width (obj/get dom "clientWidth")]
-        (swap! state assoc :width width)))
-
     (mf/with-effect [width filtered-colors]
       (when (not= 0 (:offset @state))
         (swap! state assoc :offset 0)))
@@ -186,12 +178,13 @@
                           :on-click on-toggle-search
                           :aria-label (tr "workspace.assets.search")}]])
 
+     ;; Arrows for scrolling the color palette, those buttons no not form part of the DS
      (when show-arrows?
        [:button {:class (stl/css :left-arrow)
                  :disabled (= offset 0)
-                 :on-click on-left-arrow-click} deprecated-icon/arrow])
+                 :on-click on-left-arrow-click}
+        [:> icon* {:icon-id i/arrow :class (stl/css :arrow-icon)}]])
      [:div {:class (stl/css :color-palette-content)
-            :ref container
             :on-wheel on-scroll}
       (if (empty? filtered-colors)
         [:div {:class  (stl/css :color-palette-empty)
@@ -212,7 +205,8 @@
      (when show-arrows?
        [:button {:class (stl/css :right-arrow)
                  :disabled (= offset max-offset)
-                 :on-click on-right-arrow-click} deprecated-icon/arrow])]))
+                 :on-click on-right-arrow-click}
+        [:> icon* {:icon-id i/arrow :class (stl/css :arrow-icon)}]])]))
 
 (mf/defc recent-colors-palette*
   {::mf/private true}

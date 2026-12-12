@@ -14,6 +14,7 @@
    [app.common.uri :as u]
    [app.config :as cf]
    [app.main.data.event :as-alias ev]
+   [app.util.globals :as globals]
    [app.util.http :as http]
    [app.util.sse :as sse]
    [beicon.v2.core :as rx]
@@ -32,6 +33,7 @@
   #{:network              ; js/fetch network-level failure
     :bad-gateway          ; 502
     :service-unavailable  ; 503
+    :gateway-error        ; 504 and the Cloudflare 52x family
     :offline})            ; status 0 (browser offline)
 
 (defn retryable-error?
@@ -79,6 +81,47 @@
 
 ;; -- Response handling -------------------------------------------------------
 
+(def ^:private gateway-statuses
+  "Statuses raised by an edge proxy when the request never reached the
+  backend or its answer never came back."
+  #{504    ; gateway timeout
+    520    ; cloudflare: unknown origin error
+    521    ; cloudflare: origin is down
+    522    ; cloudflare: connection timed out
+    523    ; cloudflare: origin unreachable
+    524})  ; cloudflare: origin timed out
+
+(def ^:private max-body-excerpt
+  "Number of characters kept from a body that we could not interpret."
+  500)
+
+(defn- body-excerpt
+  "Keeps the head of an uninterpretable body. Error pages from proxies run
+  into tens of kilobytes and the excerpt is enough to recognize them."
+  [body]
+  (if (and (string? body) (> (count body) max-body-excerpt))
+    (str (subs body 0 max-body-excerpt) "...")
+    body))
+
+(defn- request-method
+  "Returns the RPC method name of a `/methods/<name>` URI, or nil when the
+  URI does not name an RPC method. It avoids parsing the URI and keeps path
+  ids out of the report hint."
+  [uri]
+  (let [path (some-> uri str (str/split #"\?") first)]
+    (when (and path (str/includes? path "/methods/"))
+      (some-> path (str/split #"/") last not-empty))))
+
+(defn- http-error-hint
+  "Stable hint for an HTTP error the report classifier groups by. It names
+  the status, the method and the error code; values never enter the hint."
+  [uri status body]
+  (let [method (request-method uri)
+        code   (or (:code body) (:type body))]
+    (str "http error " status
+         (when method (str " " method))
+         (when (some? code) (str " " (name code))))))
+
 (defn handle-response
   [{:keys [status body headers uri] :as response}]
   (cond
@@ -109,17 +152,57 @@
     (= 413 status)
     (rx/throw (ex-info "http error"
                        {:type :validation
-                        :code :request-body-too-large}))
+                        :code :request-body-too-large
+                        :hint "request body too large"
+                        :uri uri
+                        :status status}))
 
     (and (= status 403)
          (or (= "cloudflare" (get headers "server"))
              (= "challenge" (get headers "cf-mitigated"))))
     (rx/throw (ex-info "http error"
                        {:type :authorization
-                        :code :challenge-required}))
+                        :code :challenge-required
+                        :hint "challenge required"
+                        :uri uri
+                        :status status}))
 
     (and (>= status 400) (map? body))
-    (rx/throw (ex-info "http error" (assoc body :uri uri :status status)))
+    (rx/throw (ex-info "http error"
+                       (assoc body
+                              :uri uri
+                              :status status
+                              :hint (or (:hint body)
+                                        (http-error-hint uri status body)))))
+
+    ;; The branches below handle responses the backend never wrote: the
+    ;; body carries no error code, so the status is all we can read.
+
+    (contains? gateway-statuses status)
+    (rx/throw
+     (ex/error :type :gateway-error
+               :code :gateway-error
+               :hint "the request did not reach the backend"
+               :uri uri
+               :status status))
+
+    (= 429 status)
+    (rx/throw
+     (ex/error :type :rate-limit
+               :code :rate-limited
+               :hint "too many requests"
+               :uri uri
+               :status status))
+
+    (>= status 400)
+    (rx/throw
+     (ex/error :type :unexpected-response
+               :code :unexpected-error-response
+               :hint "unexpected error response"
+               :uri uri
+               :status status
+               :headers headers
+               :data (body-excerpt body)))
 
     :else
     (rx/throw
@@ -129,7 +212,7 @@
                :uri uri
                :status status
                :headers headers
-               :data body))))
+               :data (body-excerpt body)))))
 
 (def default-options
   {:update-file {:query-params [:id]}
@@ -162,6 +245,16 @@
 
    :retrieve-list-of-builtin-templates {:query-params :all}})
 
+(defn- get-backend-headers
+  [params]
+  ;; RPC and OIDC select a public base on the backend. The backend validates
+  ;; the page origin, which is needed even for GETs without an Origin header.
+  (let [origin (.-origin ^js globals/location)]
+    (cond-> {"x-external-session-id" (cf/external-session-id)
+             "x-event-origin" (::ev/origin (meta params))}
+      (some? origin)
+      (assoc "x-penpot-origin" origin))))
+
 (defn- send!
   [id params options]
   (let [{:keys [response-type
@@ -192,10 +285,9 @@
         {:method method
          :uri (u/join cf/public-uri "api/main/methods/" nid)
          :credentials "include"
-         :headers {"accept" "application/transit+json,text/event-stream,*/*"
-                   "x-external-session-id" (cf/external-session-id)
-                   "x-session-id" (str cf/session-id)
-                   "x-event-origin" (::ev/origin (meta params))}
+         :headers (assoc (get-backend-headers params)
+                         "accept" "application/transit+json,text/event-stream,*/*"
+                         "x-session-id" (str cf/session-id))
          :body (when (= method :post)
                  (if form-data?
                    (http/form-data params)
@@ -261,8 +353,7 @@
     (->> (http/send! {:method :post
                       :uri uri
                       :credentials "include"
-                      :headers {"x-external-session-id" (cf/external-session-id)
-                                "x-event-origin" (::ev/origin (meta params))}
+                      :headers (get-backend-headers params)
                       :query params})
          (rx/map http/conditional-decode-transit)
          (rx/mapcat handle-response))))
@@ -311,8 +402,7 @@
   (->> (http/send! {:method :post
                     :uri  (u/join cf/public-uri "api/main/methods/" (name id))
                     :credentials "include"
-                    :headers {"x-external-session-id" (cf/external-session-id)
-                              "x-event-origin" (::ev/origin (meta params))}
+                    :headers (get-backend-headers params)
                     :body (http/form-data params)})
        (rx/map http/conditional-decode-transit)
        (rx/mapcat handle-response)))
