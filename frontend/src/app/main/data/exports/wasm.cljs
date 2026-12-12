@@ -7,6 +7,7 @@
 (ns app.main.data.exports.wasm
   (:require
    [app.common.media :refer [format->mtype]]
+   [app.common.render-wasm.wasm :as wasm]
    [app.render-wasm.api :as wasm.api]
    [app.util.dom :as dom]
    [app.util.webapi :as wapi]
@@ -48,13 +49,17 @@
 
   Raster formats use the GPU surface when it fits; otherwise the CPU
   raster path (same as the headless exporter) so oversized shapes still
-  export locally without calling the server API."
+  export locally without calling the server API.
+
+  Headless (the server executor) has no GPU surface: export-target would
+  read it and abort, and render-shape-pixels rasterizes on the CPU there."
   [{:keys [type scale object-id] :as _export}]
   (let [scale (or scale 1)]
     (case type
       :pdf (wasm.api/render-shape-pdf object-id)
       :svg (wasm.api/render-shape-svg object-id scale)
-      (if (= :client (wasm.api/export-target object-id scale type))
+      (if (or ^boolean wasm/headless?
+              (= :client (wasm.api/export-target object-id scale type)))
         (wasm.api/render-shape-pixels object-id scale type true)
         (wasm.api/render-shape-raster object-id scale type)))))
 

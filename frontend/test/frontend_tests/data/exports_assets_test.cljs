@@ -6,6 +6,7 @@
 
 (ns frontend-tests.data.exports-assets-test
   (:require
+   [app.common.render-wasm.wasm :as wasm]
    [app.common.uuid :as uuid]
    [app.main.data.exports.assets :as de]
    [app.main.data.exports.wasm :as wasm.exports]
@@ -285,6 +286,24 @@
        (t/is (empty? @cmd-calls) "no exporter RPC")
        (t/is (= :single @worker-kind))
        (t/is (= ["huge.png" "image/png" "blob:png"] @downloaded))))))
+
+;; Scenario: the server executor runs WASM headless, without a GPU surface.
+;; Proves: export-bytes rasterizes on the CPU and never asks export-target,
+;; which reads the GPU surface and aborts there.
+(t/deftest headless-export-bytes-skips-the-gpu-target
+  (let [pixels (atom nil)
+        prev   wasm/headless?]
+    (set! wasm/headless? true)
+    (try
+      (with-redefs [wasm.api/export-target       (fn [& _] (throw (ex-info "no GPU" {})))
+                    wasm.api/render-shape-pixels (fn [id scale type export?]
+                                                   (reset! pixels [id scale type export?])
+                                                   :bytes)
+                    wasm.api/render-shape-raster (fn [& _] (throw (ex-info "not this path" {})))]
+        (t/is (= :bytes (wasm.exports/export-bytes export)))
+        (t/is (= [(:object-id export) 1 :png true] @pixels)))
+      (finally
+        (set! wasm/headless? prev)))))
 
 ;; Scenario: WASM reports true `:too-large` (beyond raster limits). Proves:
 ;; toast and no RPC — the exporter would fail the same way.
