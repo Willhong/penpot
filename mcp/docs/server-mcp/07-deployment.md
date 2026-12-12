@@ -121,3 +121,6 @@ upstream develop(`31c139b49`, 2026-12-11)을 합친 `0df8d8fe1`과 배포에서 
 - **키 회수 오류 코드**: upstream `penpotMgmt`가 backend 오류를 ex-data 없는 오류로 바꿔 넘겨, 키를 지운 뒤의 호출이 `forbidden`이 아니라 `execution-error`로 왔다. 두 모양을 모두 `forbidden`으로 알린다.
 - **빌드 스크립트**: release 빌드가 JS를 `js/<버전>/`에 두도록 바뀌어 번역·render-wasm 복사 경로를 고쳤고, upstream이 지운 `frontend/text-editor`를 복사 목록에서 뺐다.
 
+### 남은 것 (2026-12-12)
+
+- **공유 팀의 역할 변경**: backend가 팀 멤버 역할 변경·소유자 이전 때 admin console의 `api/teams/<id>/viewers`를 묻는데, 2.20.0 console에는 없어 406이 오고 그 동작이 실패한다. 공유 팀이 0개라 지금 막힌 사용자는 없고, 화면 표시용 조회는 backend 로그에 `nitrate request failed` 오류만 남긴다. 사용자 결정(2026-12-12): 그대로 두고, 이 API가 있는 upstream admin console이 나오면 Harbor에 옮겨 `values.yaml`의 `adminConsole.image.tag`를 올린다.
