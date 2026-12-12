@@ -84,9 +84,14 @@
   "Contract code of an error the user code let through, for the one case
   the contract names: the backend refusing the MCP token (deleted or
   expired while the session lives) is `forbidden`. Nil otherwise; the host
-  reports those as `execution-error`, as the browser plugin does."
+  reports those as `execution-error`, as the browser plugin does.
+
+  The workspace API rejects with the backend's ex-info; `penpotMgmt`
+  rejects with a plain error that carries the backend type as `type`."
   [cause]
-  (when (= :authentication (:type (ex-data cause)))
+  (when (or (= :authentication (:type (ex-data cause)))
+            (and (instance? js/Error cause)
+                 (= "authentication" (unchecked-get cause "type"))))
     "forbidden"))
 
 (defn- with-contract-errors

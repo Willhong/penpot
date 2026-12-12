@@ -78,6 +78,7 @@
    [frontend-tests.debug-logging-test]
    [frontend-tests.errors-governor-test]
    [frontend-tests.errors-test]
+   [frontend-tests.executor-api-test]
    [frontend-tests.executor-history-test]
    [frontend-tests.fonts-test]
    [frontend-tests.helpers-shapes-test]
@@ -293,6 +294,7 @@
    'frontend-tests.composable-tests.comp.sync-test
    'frontend-tests.config-test
    'frontend-tests.copy-as-svg-test
+   'frontend-tests.executor-api-test
    'frontend-tests.executor-history-test
    'frontend-tests.data.auth-test
    'frontend-tests.data.clipboard-test
