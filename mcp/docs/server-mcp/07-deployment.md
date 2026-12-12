@@ -26,7 +26,7 @@ design.hktlabs.com(nucbox k3s, namespace `penpot`, Helm release `penpot`)에 서
 
 | 구성 | 값 |
 |---|---|
-| 이미지 | `harbor.hktlabs.com/library/penpot-{frontend,backend,exporter,mcp-executor}:hkt-<sha>`. admin console은 upstream 2.18.3 그대로(소스가 이 저장소에 없다) |
+| 이미지 | `harbor.hktlabs.com/library/penpot-{frontend,backend,exporter,mcp-executor}:hkt-<sha>`. admin console은 upstream 이미지(소스가 이 저장소에 없다)를 Harbor에 옮겨 쓴다: `penpot-admin-console:2.20.0`. k3s는 Docker Hub에서 받지 못한다(401) |
 | MCP 이미지 | release MCP 이미지 위에 frontend `:executor` 빌드, 그 빌드가 import하는 frontend `node_modules`, render-wasm, `index.html`(보고하는 버전)을 얹는다 (`Dockerfile.mcp-executor`) |
 | 실행 방식 | `PENPOT_MCP_EXECUTOR=optional`: 브라우저 플러그인이 기본, 주소에 `executor=server`가 있으면 서버 실행 |
 | 인증 | backend `enable-access-tokens` 필수. 없으면 backend가 `Authorization` 헤더를 읽지 않아 모든 서버 실행이 `forbidden`이다. MCP pod에 `PENPOT_SECRET_KEY`를 줘 backend와 같은 `mcp` 공유 키를 만든다 |
@@ -98,3 +98,26 @@ kubectl -n penpot exec -i deploy/penpot-backend -- tar -C /opt/data/assets --str
 - backend 로그에 `audit-log-archive` cron 오류가 매번 남는다(`:app.db/pool` 누락). upstream develop 코드이고 편집 동작과 무관하다.
 - 운영 데이터로 롤백을 실제 실행하지는 않았다. 같은 백업으로 별도 namespace에서 리허설했다.
 - `build.sh`의 마지막 두 수정(스모크 단계가 끝나지 않던 문제, `index.html` 복사)은 이번 빌드에서 같은 단계를 손으로 돌려 반영했다. 고친 스크립트를 처음부터 끝까지 다시 돌리지는 않았다.
+
+## 6. upstream 동기화 배포 (2026-12-12, `c39b2b8b9`, Helm revision 9)
+
+upstream develop(`31c139b49`, 2026-12-11)을 합친 `0df8d8fe1`과 배포에서 드러난 결손 수정을 올렸다. 배포 전 백업은 `~/backups/penpot/2026-12-12-pre-upstream-sync/`(pg_dump, assets, helm values)에 있다. backend가 마이그레이션 11개(0155-add-idx-to-file-change ~ 0162, 합계 170 → 181개)를 적용했으므로 되돌릴 때는 4절대로 이 백업을 복원하고 revision 4로 돌린다.
+
+| 완료 기준 | 결과 |
+|---|---|
+| 검증 | Docker 개발 환경에서 render-wasm·common·backend·frontend·exporter·mcp·plugins의 lint·test·fmt 통과 |
+| 웹 | `/`, `/readyz` 200, 화면이 보고하는 버전이 배포 커밋 |
+| admin console | `/admin-console/`이 로그인 화면으로 보낸다(redirect 반복 없음) |
+| 서버 실행 편집 | 새 파일에 flex 보드·한글 텍스트·사각형 저장(revn 0→1), 다시 읽은 위치 텍스트 24,24 / 사각형 24,63. 새 세션에서 색·크기 변경 저장(revn 2) |
+| 서버 실행 출력 | PNG 320×200, 한글 정상 |
+| 열린 브라우저 실시간 반영 | 파일을 연 탭에 서버 변경(색·크기)이 새로고침 없이 나타남. AI presence 표시도 보임 |
+| 인증 회수·권한 거부 | `pen21_auth_check.py`: 남의 파일 `not-found`, 키를 지운 뒤 같은 세션·새 세션 모두 `forbidden`, 저장 없음 |
+
+### 배포 중 고친 결손
+
+- **admin console redirect 반복**: upstream frontend nginx가 `/admin-console`을 떼고 넘긴다(#12358). 2.18.3 console은 그 접두사를 다시 붙여 redirect해서 끝없이 돈다. 같은 nginx와 나온 2.20.0 console로 올렸다.
+- **실행기 메모리 초과**: upstream은 schema를 처음 검사할 때 만들도록 바꿨는데(#12711), release 빌드마다 켜는 설정이라 이 fork의 `:executor` 빌드에는 꺼져 있었다. 실행기가 시작하자마자 512 MB 한도를 넘겨 모든 서버 실행이 `engine-error`였다. 켠 뒤 시작 직후 heap 886 MB → 186 MB.
+- **서버 출력 실패**: upstream이 plugin 출력에 GPU 크기 확인(`export_target`)을 넣었다. 실행기는 GPU 없이 돌아 `WASM Error (wasm-critical)`로 멈췄다. 실행기에서는 이전처럼 CPU raster로 바로 간다.
+- **키 회수 오류 코드**: upstream `penpotMgmt`가 backend 오류를 ex-data 없는 오류로 바꿔 넘겨, 키를 지운 뒤의 호출이 `forbidden`이 아니라 `execution-error`로 왔다. 두 모양을 모두 `forbidden`으로 알린다.
+- **빌드 스크립트**: release 빌드가 JS를 `js/<버전>/`에 두도록 바뀌어 번역·render-wasm 복사 경로를 고쳤고, upstream이 지운 `frontend/text-editor`를 복사 목록에서 뺐다.
+
