@@ -2,29 +2,8 @@
 // in the browser, so both expose the same members with the same checks (bundled from source, see
 // `build:executor` and `vendor.d.ts`).
 import { createApi } from "@penpot/plugins-runtime/api";
+import { MCP_PLUGIN_MANIFEST } from "./McpPluginManifest";
 import { uiOnly } from "./ServerContext";
-
-/**
- * Manifest of the MCP plugin (`mcp/packages/plugin/public/manifest.json`), whose identity and permissions
- * the server-side executor takes over.
- */
-const MCP_PLUGIN_MANIFEST = {
-    pluginId: "96dfa740-005d-8020-8007-55ede24a2bae",
-    name: "Penpot MCP Plugin",
-    host: "",
-    code: "",
-    version: 2 as const,
-    scope: "global" as const,
-    permissions: [
-        "user:read",
-        "content:read",
-        "content:write",
-        "library:read",
-        "library:write",
-        "comment:read",
-        "comment:write",
-    ],
-};
 
 /**
  * Server counterpart of the plugins runtime's plugin manager (`createPluginManager`): the object `createApi`
