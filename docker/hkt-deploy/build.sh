@@ -72,7 +72,7 @@ step "image mcp-executor"
 ctx="$(mktemp -d)"
 trap 'rm -rf "$ctx"' EXIT
 mkdir -p "$ctx/executor-frontend/target" "$ctx/executor-frontend/wasm"
-rsync -a frontend/node_modules frontend/packages frontend/text-editor frontend/package.json \
+rsync -a frontend/node_modules frontend/packages frontend/package.json \
     "$ctx/executor-frontend/"
 rsync -a --exclude '*.map' frontend/target/executor "$ctx/executor-frontend/target/"
 # a release build keeps its scripts in js/<version tag>/
