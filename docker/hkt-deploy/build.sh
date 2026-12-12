@@ -76,9 +76,10 @@ rsync -a frontend/node_modules frontend/packages frontend/package.json \
     "$ctx/executor-frontend/"
 rsync -a --exclude '*.map' frontend/target/executor "$ctx/executor-frontend/target/"
 # a release build keeps its scripts in js/<version tag>/
-shopt -s nullglob
-wasm_js=(bundles/frontend/js/render-wasm.js bundles/frontend/js/*/render-wasm.js)
-shopt -u nullglob
+wasm_js=()
+for f in bundles/frontend/js/render-wasm.js bundles/frontend/js/*/render-wasm.js; do
+    [[ -f "$f" ]] && wasm_js+=("$f")
+done
 if [[ ${#wasm_js[@]} -ne 1 ]]; then
     echo "expected one render-wasm.js in bundles/frontend/js, found ${#wasm_js[@]}" >&2
     exit 1
