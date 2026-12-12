@@ -12,7 +12,7 @@ design.hktlabs.com(nucbox k3s, namespace `penpot`, Helm release `penpot`)에 서
    ```
 
    - `&executor=server`를 빼면 지금까지처럼 브라우저 플러그인으로 실행한다. 그때는 Penpot 탭에서 메인 메뉴 → MCP → Connect가 필요하다.
-   - 서버 실행은 `execute_code`의 `fileId`로 열 파일을 정한다. 처음 쓸 때는 `penpotMgmt.listProjects()` / `listFiles()` / `createFile()`로 파일을 찾거나 만든다.
+   - 서버 실행은 `execute_code`의 `fileId`로 열 파일을 정한다. 처음 쓸 때는 `penpotMgmt.listProjects()`로 프로젝트를 받고, 그 프로젝트의 `listFiles()` / `createFile({ name })`으로 파일을 찾거나 만든다.
 3. 실패는 오류 코드로 온다(`03-runtime-contract.md` §7). 사용자가 흔히 보는 것:
 
    | 코드 | 뜻 | 할 일 |
